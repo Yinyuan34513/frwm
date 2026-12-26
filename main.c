@@ -19,6 +19,8 @@
  *   - EWMH minimum: _NET_SUPPORTED, _NET_CLIENT_LIST, _NET_ACTIVE_WINDOW
  *     (set and honoured), so taskbars, switchers and screen recorders see it
  */
+#define _POSIX_C_SOURCE 200809L   /* kill, setenv, nanosleep */
+
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
@@ -30,6 +32,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -111,6 +116,9 @@ static unsigned long menu_bg, menu_fg, menu_hl, menu_sep, menu_edge;
 static unsigned int altmask;
 static unsigned int lockmasks[3];
 
+/* Set by --nested: the server we started, so it can be torn down on exit. */
+static pid_t nested_pid;
+
 /* Set after a keyboard focus change: pointer enters are ignored until the
  * pointer really moves, otherwise the very next EnterNotify undoes Alt+Tab. */
 static int hold_focus_until_motion;
@@ -143,7 +151,24 @@ static int on_x_error(Display *d, XErrorEvent *e) {
 
 static void on_signal(int sig) {
     (void)sig;
+    if (nested_pid > 0)
+        kill(nested_pid, SIGTERM);
     _exit(0);           /* the server reparents saved-set clients back to root */
+}
+
+static void sleep_ms(long ms) {
+    struct timespec ts;
+
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+static void kill_nested(void) {
+    if (nested_pid > 0) {
+        kill(nested_pid, SIGTERM);
+        nested_pid = 0;
+    }
 }
 
 static unsigned long lookup_color(const char *name, unsigned long fallback) {
@@ -153,6 +178,46 @@ static unsigned long lookup_color(const char *name, unsigned long fallback) {
                          &exact))
         return color.pixel;
     return fallback;
+}
+
+/* Build the pointer cursor without assuming anything about the server.
+ *
+ * XCreateFontCursor needs the "cursor" font; a minimal Xorg (no font path at
+ * all, or a server built without the embedded cursor font) returns 0, and a
+ * cursor of 0 is exactly the value that means "draw no pointer", so the failure
+ * is silent and looks like a broken window manager. Fall back to a hand-drawn
+ * 8x12 arrow, which needs nothing but a bitmap. */
+static Cursor make_pointer_cursor(void) {
+    static const unsigned char arrow[] = {
+        0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC, 0xFE, 0xFF,
+        0xF8, 0xD8, 0x88, 0x00,
+    };
+    Cursor c = XCreateFontCursor(dpy, XC_left_ptr);
+    Pixmap src, mask;
+    XColor black, white;
+    Colormap cmap = DefaultColormap(dpy, screen);
+
+    if (c)
+        return c;
+
+    src = XCreateBitmapFromData(dpy, root, (const char *)arrow, 8, 12);
+    mask = XCreateBitmapFromData(dpy, root, (const char *)arrow, 8, 12);
+    if (!src || !mask) {
+        if (src)
+            XFreePixmap(dpy, src);
+        if (mask)
+            XFreePixmap(dpy, mask);
+        return None;
+    }
+    memset(&black, 0, sizeof(black));
+    memset(&white, 0, sizeof(white));
+    black.red = black.green = black.blue = 0;
+    white.red = white.green = white.blue = 0xFFFF;
+    c = XCreatePixmapCursor(dpy, src, mask, &black, &white, 0, 0);
+    XFreePixmap(dpy, src);
+    XFreePixmap(dpy, mask);
+    (void)cmap;
+    return c;
 }
 
 static Client *find_client(Window w) {
@@ -872,13 +937,149 @@ static void menu_open(int mx, int my) {
 
 /* ---- main ---- */
 
-int main(void) {
+/* ---- command line ---- */
+
+#define FRWM_VERSION "0.2"
+
+static void usage(FILE *out) {
+    fprintf(out,
+"frwm " FRWM_VERSION " - a minimal, humane X11 window manager (fork of rwm)\n"
+"\n"
+"usage: frwm [options]\n"
+"\n"
+"options:\n"
+"  -h, --help             show this help and exit\n"
+"  -v, --version          print the version and exit\n"
+"  -n, --nested [GEOM]    run nested: start Xephyr (or Xvfb, if Xephyr is not\n"
+"                         installed) on the first free display and manage\n"
+"                         that one instead of $DISPLAY. GEOM is\n"
+"                         WIDTHxHEIGHT[xDEPTH]; default 1024x768x24.\n"
+"\n"
+"keys:\n"
+"  Alt+LeftDrag            move window        Alt+arrow         move 16 px\n"
+"  Alt+RightDrag           resize window      Alt+Shift+arrow   resize 16 px\n"
+"  Alt+Tab / Alt+Shift+Tab cycle focus        Alt+F4 / Alt+Q    close window\n"
+"  right click on bare desktop -> menu (up/down + Return, Esc cancels)\n"
+"\n"
+"exit: Ctrl+C / SIGTERM, or \"Exit frwm\" in the menu.\n"
+"\n"
+"Running nested is the easy way to try it without touching your session:\n"
+"  frwm --nested 1280x800 &\n"
+"  DISPLAY=:1 xterm &            # whatever display frwm printed\n");
+}
+
+static int display_is_free(const char *name) {
+    Display *d = XOpenDisplay(name);
+
+    if (!d)
+        return 1;
+    XCloseDisplay(d);
+    return 0;
+}
+
+/* status of the nested server, if it died before answering */
+static int nested_status;
+
+/* 1 = the display answers, 0 = it never came up */
+static int wait_for_display(const char *name, pid_t pid) {
+    int i, st;
+
+    for (i = 0; i < 100; i++) {          /* up to 10 s */
+        Display *d = XOpenDisplay(name);
+        if (d) {
+            XCloseDisplay(d);
+            return 1;
+        }
+        if (waitpid(pid, &st, WNOHANG) == pid) {
+            nested_status = st;
+            return 0;
+        }
+        sleep_ms(100);
+    }
+    return 0;
+}
+
+static int start_nested(const char *geom) {
+    char g[64], name[32];
+    int n, depth = 0;
+    const char *p;
+
+    snprintf(g, sizeof(g), "%s", geom);
+    for (p = g; *p; p++)
+        if (*p == 'x' || *p == 'X')
+            depth++;
+    if (depth == 1 && strlen(g) < sizeof(g) - 4)
+        strcat(g, "x24");
+
+    for (n = 1; n < 32; n++) {
+        pid_t pid;
+        snprintf(name, sizeof(name), ":%d", n);
+        if (!display_is_free(name))
+            continue;
+
+        pid = fork();
+        if (pid < 0) {
+            perror("frwm: fork");
+            return 0;
+        }
+        if (pid == 0) {
+            /* Displays (parent) is inherited, which is what Xephyr needs. */
+            execlp("Xephyr", "Xephyr", name, "-screen", "0", g, "-ac",
+                   (char *)NULL);
+            execlp("Xvfb", "Xvfb", name, "-screen", "0", g, "-nolisten", "tcp",
+                   (char *)NULL);
+            _exit(127);
+        }
+
+        if (wait_for_display(name, pid)) {
+            nested_pid = pid;
+            setenv("DISPLAY", name, 1);
+            printf("frwm: nested display %s (%s)\n", name, g);
+            fflush(stdout);
+            return 1;
+        }
+        if (WIFEXITED(nested_status) && WEXITSTATUS(nested_status) == 127) {
+            fprintf(stderr, "frwm: --nested needs Xephyr or Xvfb in PATH\n");
+            return 0;
+        }
+        kill(pid, SIGTERM);
+    }
+    fprintf(stderr, "frwm: --nested found no free display to start a server on\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
     XEvent ev;
     XColor color, exact;
+    int i;
+    const char *nested_geom = NULL;
+
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+            usage(stdout);
+            return 0;
+        } else if (!strcmp(a, "-v") || !strcmp(a, "--version")) {
+            printf("frwm " FRWM_VERSION "\n");
+            return 0;
+        } else if (!strcmp(a, "-n") || !strcmp(a, "--nested")) {
+            nested_geom = (i + 1 < argc && argv[i + 1][0] != '-')
+                              ? argv[++i] : "1024x768x24";
+        } else {
+            fprintf(stderr, "frwm: unknown option '%s'\n\n", a);
+            usage(stderr);
+            return 2;
+        }
+    }
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    atexit(kill_nested);
     XSetErrorHandler(on_x_error);
+
+    /* --nested has to come before XOpenDisplay: it rewrites $DISPLAY. */
+    if (nested_geom && !start_nested(nested_geom))
+        return 1;
 
     dpy = XOpenDisplay(NULL);
     if (!dpy) {
@@ -910,7 +1111,7 @@ int main(void) {
 
     /* Always hand the server a real cursor: a None cursor on the root window
      * means the pointer is not drawn at all (visible on Xvfb / bare X). */
-    ptr_cursor = XCreateFontCursor(dpy, XC_left_ptr);
+    ptr_cursor = make_pointer_cursor();
     if (ptr_cursor)
         XDefineCursor(dpy, root, ptr_cursor);
 
@@ -942,8 +1143,12 @@ int main(void) {
     net_active_update();
     scan_existing();
 
-    printf("frwm: altmask=0x%x lockmasks={0x%x, 0x%x, 0x%x}\n",
-           altmask, lockmasks[0], lockmasks[1], lockmasks[2]);
+    printf("frwm: altmask=0x%x lockmasks={0x%x, 0x%x, 0x%x} cursor=0x%lx\n",
+           altmask, lockmasks[0], lockmasks[1], lockmasks[2],
+           (unsigned long)ptr_cursor);
+    if (!ptr_cursor)
+        fprintf(stderr, "frwm: warning: no cursor could be created; the "
+                        "pointer will not be drawn over the desktop\n");
     printf("frwm started. Alt+LeftDrag/arrows: move, Alt+RightDrag/"
            "Alt+Shift+arrows: resize,\n"
            "              Alt+Tab / Alt+Shift+Tab: focus, Alt+F4/Q: close,\n"

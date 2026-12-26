@@ -20,13 +20,33 @@ desktop environment and is not trying to become one.
 ## Quick start
 
 ```sh
-make            # build ./frwm
-./frwm          # run it (needs an X server; inside Xephyr/Xvfb works fine)
-make test       # headless self-test in a throwaway Xvfb (24 assertions)
+make                          # build ./frwm
+./frwm                        # manage the current $DISPLAY
+./frwm --nested 1280x800      # or run nested, inside Xephyr, without touching your session
+./frwm --help                 # options and key bindings
+make test                     # headless self-test, 31 assertions
 ```
 
 Exit with `Ctrl+C` in the terminal you started it from, or `Alt+F4` on an empty
 desktop area (there is no other way out — see *Deliberately missing*).
+
+## Command line
+
+```
+frwm [-h|--help] [-v|--version] [-n|--nested [GEOM]]
+```
+
+`--nested` starts `Xephyr` on the first free display number (`Xvfb` if Xephyr
+is not installed), waits until that display answers, rewrites `$DISPLAY` and
+manages it. It prints which display it took:
+
+```
+frwm: nested display :1 (1280x800x24)
+```
+
+so the clients you want to test go in with `DISPLAY=:1 foo`. The server is
+killed when frwm exits (SIGINT/SIGTERM or `Exit frwm` in the menu). `GEOM` is
+`WIDTHxHEIGHT[xDEPTH]` and defaults to `1024x768x24`.
 
 ## Keys and mouse
 
@@ -101,6 +121,21 @@ desktop could come up with an invisible pointer. `frwm` now creates
 on every frame, and passes it to the button grabs so a drag never swaps in a
 blank cursor over a client that sets one.
 
+If `XCreateFontCursor` itself fails — a server with no font path at all —
+frwm falls back to a hand-drawn 8×12 arrow built from a bitmap, which needs
+nothing from the font system, and the startup line reports what happened:
+
+```
+frwm: altmask=0x8 lockmasks={0x2, 0x10, 0x0} cursor=0x200001
+```
+
+A non-zero `cursor=` means a cursor really was created and installed on the
+root. If it prints zero, the server refused both paths and frwm says so on
+stderr. Note this only fixes what the *window manager* controls: if the X
+driver never allocates a cursor (hardware cursor unavailable and `SWCursor`
+off, or the server was started with `-nocursor`), the pointer is invisible on
+every window and no WM can change that.
+
 Everything upstream got right is kept: reparenting into frames,
 `XAddToSaveSet`, the `BadAccess` probe for an existing WM, the Alt/Lock modifier
 combination set (CapsLock/NumLock/ScrollLock × Alt, eight grabs per key), and
@@ -119,7 +154,7 @@ If you want those, use a WM that has them; frwm stays a 850-line single file.
 asserts on `xwininfo`/`xprop`/the test client's own event log. Last run:
 
 ```
-26 passed, 0 failed
+31 passed, 0 failed
 ```
 
 covering: frame geometry, drag move/resize deltas, the `ConfigureRequest`
@@ -129,6 +164,11 @@ binding, `WM_DELETE_WINDOW` delivery, `_NET_CLIENT_LIST`,
 `_NET_ACTIVE_WINDOW`, `WM_STATE`, `PMinSize` clamping, the off-screen clamp,
 the root menu opening on a bare-desktop right click, its first entry focusing
 the newest window, and `Esc` dismissing it.
+
+The last five are the CLI and nesting: `--help` exits 0 with a usage line,
+`--version`, `--nested` bringing up a server and reporting its display, that
+display being managed (`_NET_SUPPORTED` present on it), and the server being
+torn down when frwm exits.
 
 One thing the headless test cannot assert: the cursor. `GetWindowAttributes` has
 no cursor field at all (the protocol reply does not carry it) and Xvfb does not
@@ -155,4 +195,5 @@ BSD-3-Clause, same as upstream. `LICENSE` keeps
 - **协议**：补 `WM_STATE`、`WM_TAKE_FOCUS`、`PMinSize/PMaxSize` 钳制、离屏钳制，以及 EWMH 三件套 `_NET_SUPPORTED/_NET_CLIENT_LIST/_NET_ACTIVE_WINDOW`。
 - **光标**：以前从头到尾没定义过光标。cursor 为 `None` 的窗口继承父窗口，而根窗口的 `None` 意思是"完全不画指针"——裸服务器（Xvfb、没带会话的 Xorg）正是这样。frame 创建时没给 cursor，于是整块桌面可能一根指针都看不见。现在启动时 `XC_left_ptr` 只创建一次，根窗口先定义、每个 frame 再定义，并把它传给按钮 grab，拖动时也不会被客户端的空白 cursor 顶掉。
 - **右键菜单**：桌面空白处右键弹出菜单，列出当前窗口（`*` 为焦点窗口）、`Close window`、`Exit frwm`；纯 Xlib 图元 + 核心 `fixed` 字体绘制，打开时抓指针和键盘，`↑/↓` 选择、`Return` 执行、`Esc` 取消。客户端窗口内的右键仍然交给客户端，只有桌面空白处才弹菜单。
+- **命令行**：`--help` / `--version` / `--nested [WxH[xD]]`。`--nested` 自己挑一个空闲 display 号起 Xephyr（没装就退到 Xvfb），等到能连上再改写 `$DISPLAY` 并接管它，退出时把那个服务器一起带走——想试又不想动自己的 startx 会话就用这个。启动行会打印 `cursor=0x...`，非零就说明光标真的装上去了；`XCreateFontCursor` 在完全没有字体路径的服务器上会失败，此时退回到手画的 8×12 位图箭头，连字体都不依赖。
 - **不做**：标题栏、任务栏、工作区、配置文件、`PResizeInc`、多屏——保持原来的极简定位。

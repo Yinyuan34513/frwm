@@ -215,6 +215,37 @@ else
     fail "menu: Esc dismisses it" "menu still mapped" "gone"
 fi
 
+# ---- 13. CLI: --help / --version / --nested -------------------------------
+if "$DIR/frwm" --help | grep -q '^usage: frwm'; then
+    pass "cli: --help prints usage and exits 0"
+else
+    fail "cli: --help prints usage and exits 0" "$("$DIR/frwm" --help | head -1)" "usage: frwm"
+fi
+eq "cli: --version" "$("$DIR/frwm" --version)" "frwm 0.2"
+
+DISPLAY=$D "$DIR/frwm" --nested 320x240 > nested.log 2>&1 &
+NPID=$!
+sleep 3
+ND=$(sed -n 's/.*nested display \(:[0-9]*\).*/\1/p' nested.log | head -1)
+if [ -n "$ND" ]; then
+    pass "nested: started a server ($ND)"
+else
+    fail "nested: started a server" "$(cat nested.log)" "a display"
+fi
+if [ -n "$ND" ] && DISPLAY=$ND xprop -root _NET_SUPPORTED 2>/dev/null | grep -q _NET_SUPPORTED; then
+    pass "nested: frwm manages that display"
+else
+    fail "nested: frwm manages that display" "no _NET_SUPPORTED on $ND" "EWMH atoms"
+fi
+kill $NPID 2>/dev/null
+sleep 1.5
+if [ -n "$ND" ] && ! DISPLAY=$ND xwininfo -root >/dev/null 2>&1; then
+    pass "nested: server is torn down when frwm exits"
+else
+    fail "nested: server is torn down when frwm exits" "$ND still answers" "gone"
+fi
+rm -f nested.log
+
 echo
 if [ "$FAIL" -ne 0 ]; then
     echo "---- frwm log ----"
