@@ -1,0 +1,205 @@
+#!/bin/bash
+# frwm self-test: asserts the behaviour the fork claims, in a throwaway Xvfb.
+# Every check prints PASS/FAIL; the script exits non-zero if anything failed.
+set -u
+D=":9"
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$DIR" || exit 1
+
+PASS=0
+FAIL=0
+pass() { PASS=$((PASS + 1)); printf 'PASS  %s\n' "$1"; }
+fail() { FAIL=$((FAIL + 1)); printf 'FAIL  %s  (got %s, want %s)\n' "$1" "$2" "$3"; }
+eq()   { if [ "$2" = "$3" ]; then pass "$1 ($2)"; else fail "$1" "$2" "$3"; fi; }
+
+cleanup() {
+    pkill -x fclient 2>/dev/null
+    pkill -x frwm 2>/dev/null
+    pkill -x Xvfb 2>/dev/null
+    rm -f a.log b.log h.log
+}
+trap cleanup EXIT
+
+# leftovers from an interrupted run would hold the display
+pkill -x fclient 2>/dev/null
+pkill -x frwm 2>/dev/null
+pkill -x Xvfb 2>/dev/null
+sleep 0.4
+
+command -v Xvfb >/dev/null || { echo "SKIP: Xvfb not installed"; exit 0; }
+command -v xdotool >/dev/null || { echo "SKIP: xdotool not installed"; exit 0; }
+command -v xprop >/dev/null || { echo "SKIP: xprop not installed"; exit 0; }
+
+gcc -O1 -o tests/fclient tests/fclient.c -lX11 || exit 1
+make -s || exit 1
+
+abs_x() { DISPLAY=$D xwininfo -id "$1" | awk '/Absolute upper-left X/{print $4}'; }
+abs_y() { DISPLAY=$D xwininfo -id "$1" | awk '/Absolute upper-left Y/{print $4}'; }
+geo_w() { DISPLAY=$D xwininfo -id "$1" | awk '/^  Width:/{print $2}'; }
+geo_h() { DISPLAY=$D xwininfo -id "$1" | awk '/^  Height:/{print $2}'; }
+focus() { DISPLAY=$D xdotool getwindowfocus; }
+# pointer to the centre of a window, so focus-follows-pointer is unambiguous
+point_at() {
+    local x y w h
+    x=$(abs_x "$1"); y=$(abs_y "$1"); w=$(geo_w "$1"); h=$(geo_h "$1")
+    DISPLAY=$D xdotool mousemove $((x + w / 2)) $((y + h / 2))
+}
+
+Xvfb $D -screen 0 800x600x24 >/dev/null 2>&1 &
+sleep 1.5
+DISPLAY=$D $DIR/frwm > frwm.log 2>&1 &
+sleep 1.0
+grep -q "frwm started" frwm.log || { echo "FAIL  frwm did not start"; cat frwm.log; exit 1; }
+
+DISPLAY=$D tests/fclient A plain > a.log 2>&1 &
+DISPLAY=$D tests/fclient B nocm   > b.log 2>&1 &
+sleep 1.2
+
+A=$(DISPLAY=$D xdotool search --name '^A$' | head -1)
+B=$(DISPLAY=$D xdotool search --name '^B$' | head -1)
+if [ -z "$A" ] || [ -z "$B" ]; then
+    echo "FAIL  clients were not mapped (A='$A' B='$B')"
+    cat frwm.log a.log b.log
+    exit 1
+fi
+FRAME=$(DISPLAY=$D xwininfo -id "$A" -tree | awk '/Parent window id/{print $4}')
+if [ -z "$FRAME" ]; then
+    echo "FAIL  client has no frame (not reparented)"
+    DISPLAY=$D xwininfo -id "$A" -tree
+    exit 1
+fi
+
+# keep the two clients apart so "what is under the pointer" is never ambiguous
+DISPLAY=$D xdotool windowmove "$B" 460 60
+sleep 0.5
+
+# ---- 1. reparenting -------------------------------------------------------
+eq "reparent: frame width = client + 6" "$(geo_w "$FRAME")" "$(( $(geo_w "$A") + 6 ))"
+eq "reparent: frame x = client abs x - 3" "$(abs_x "$FRAME")" "$(( $(abs_x "$A") - 3 ))"
+
+# ---- 2. Alt+LeftDrag moves by exactly the pointer delta -------------------
+point_at "$A"; sleep 0.3
+x0=$(abs_x "$A"); y0=$(abs_y "$A")
+DISPLAY=$D xdotool keydown alt mousedown 1; sleep 0.2
+DISPLAY=$D xdotool mousemove_relative -- 120 80; sleep 0.3
+DISPLAY=$D xdotool mouseup 1 keyup alt; sleep 0.4
+eq "drag move: dx" "$(( $(abs_x "$A") - x0 ))" 120
+eq "drag move: dy" "$(( $(abs_y "$A") - y0 ))" 80
+
+# ---- 3. Alt+RightDrag resizes by exactly the pointer delta ----------------
+w0=$(geo_w "$A"); h0=$(geo_h "$A")
+DISPLAY=$D xdotool keydown alt mousedown 3; sleep 0.2
+DISPLAY=$D xdotool mousemove_relative -- 64 48; sleep 0.3
+DISPLAY=$D xdotool mouseup 3 keyup alt; sleep 0.4
+eq "drag resize: dw" "$(( $(geo_w "$A") - w0 ))" 64
+eq "drag resize: dh" "$(( $(geo_h "$A") - h0 ))" 48
+
+# ---- 4. a client's own move request lands where it asked (regression) -----
+DISPLAY=$D xdotool windowmove "$A" 300 200; sleep 0.5
+eq "ConfigureRequest: no double offset (x)" "$(abs_x "$A")" 300
+eq "ConfigureRequest: no double offset (y)" "$(abs_y "$A")" 200
+if grep -q "CONFIGURE x=300 y=200" a.log; then
+    pass "ICCCM: client got synthetic ConfigureNotify"
+else
+    fail "ICCCM: client got synthetic ConfigureNotify" \
+         "$(grep CONFIGURE a.log | tail -1)" "x=300 y=200"
+fi
+
+# ---- 5. Alt+Tab switches focus and survives a resting pointer -------------
+point_at "$A"; sleep 0.3
+f1=$(focus)
+DISPLAY=$D xdotool keydown alt key Tab keyup alt; sleep 0.5
+f2=$(focus)
+sleep 0.6
+f3=$(focus)
+[ "$f1" != "$f2" ] && pass "Alt+Tab: focus moved" \
+                   || fail "Alt+Tab: focus moved" "$f2" "!= $f1"
+eq "Alt+Tab: focus survives pointer at rest" "$f3" "$f2"
+
+# ---- 6. ...but a real pointer move hands focus back -----------------------
+point_at "$A"; sleep 0.6
+eq "pointer move re-enables focus-follows-pointer" "$(focus)" "$A"
+
+# ---- 7. keyboard geometry -------------------------------------------------
+point_at "$A"; sleep 0.4
+eq "pointer moved focus to A" "$(focus)" "$A"
+kx0=$(abs_x "$A")
+DISPLAY=$D xdotool keydown alt key Right keyup alt; sleep 0.3
+eq "Alt+Right: move +16" "$(( $(abs_x "$A") - kx0 ))" 16
+kw0=$(geo_w "$A")
+DISPLAY=$D xdotool keydown alt keydown shift key Right keyup shift keyup alt; sleep 0.3
+eq "Alt+Shift+Right: grow +16" "$(( $(geo_w "$A") - kw0 ))" 16
+ky0=$(abs_y "$A")
+DISPLAY=$D xdotool keydown alt key Up keyup alt; sleep 0.3
+eq "Alt+Up: move -16" "$(( $(abs_y "$A") - ky0 ))" -16
+
+# ---- 8. Alt+F4 closes politely (WM_DELETE_WINDOW) -------------------------
+point_at "$A"; sleep 0.3
+DISPLAY=$D xdotool keydown alt key F4 keyup alt; sleep 0.8
+if grep -q GOT_WM_DELETE a.log; then
+    pass "Alt+F4: WM_DELETE_WINDOW delivered"
+else
+    fail "Alt+F4: WM_DELETE_WINDOW delivered" "$(tail -1 a.log)" "GOT_WM_DELETE"
+fi
+
+# ---- 9. EWMH / ICCCM properties ------------------------------------------
+if DISPLAY=$D xprop -root _NET_CLIENT_LIST | grep -q '0x'; then
+    pass "EWMH: _NET_CLIENT_LIST published"
+else
+    fail "EWMH: _NET_CLIENT_LIST published" \
+         "$(DISPLAY=$D xprop -root _NET_CLIENT_LIST)" "window list"
+fi
+if DISPLAY=$D xprop -root _NET_ACTIVE_WINDOW | grep -q '0x'; then
+    pass "EWMH: _NET_ACTIVE_WINDOW published"
+else
+    fail "EWMH: _NET_ACTIVE_WINDOW published" \
+         "$(DISPLAY=$D xprop -root _NET_ACTIVE_WINDOW)" "window id"
+fi
+if DISPLAY=$D xprop -id "$B" WM_STATE 2>/dev/null | grep -q Normal; then
+    pass "ICCCM: WM_STATE=NormalState on managed client"
+else
+    fail "ICCCM: WM_STATE=NormalState on managed client" \
+         "$(DISPLAY=$D xprop -id "$B" WM_STATE 2>/dev/null)" "Normal"
+fi
+
+# ---- 10. size hints are honoured while resizing --------------------------
+DISPLAY=$D tests/fclient H hints > h.log 2>&1 &
+sleep 1.0
+H=$(DISPLAY=$D xdotool search --name '^H$' | head -1)
+DISPLAY=$D xdotool windowmove "$H" 420 340; sleep 0.5
+point_at "$H"; sleep 0.4
+eq "size hints: client placed at 420,340" "$(abs_x "$H")" 420
+for _ in $(seq 12); do
+    DISPLAY=$D xdotool keydown alt keydown shift key Left keyup shift keyup alt
+done
+sleep 0.5
+eq "size hints: width clamped to PMinSize 200" "$(geo_w "$H")" 200
+for _ in $(seq 12); do
+    DISPLAY=$D xdotool keydown alt keydown shift key Up keyup shift keyup alt
+done
+sleep 0.5
+eq "size hints: height clamped to PMinSize 120" "$(geo_h "$H")" 120
+
+# ---- 11. a window can never be dragged fully off-screen ------------------
+point_at "$H"; sleep 0.3
+DISPLAY=$D xdotool keydown alt mousedown 1; sleep 0.2
+DISPLAY=$D xdotool mousemove 799 599; sleep 0.3
+DISPLAY=$D xdotool mouseup 1 keyup alt; sleep 0.4
+rx=$(abs_x "$H")
+if [ "$rx" -le 760 ] && [ "$rx" -ge -200 ]; then
+    pass "off-screen clamp: x=$rx stays reachable"
+else
+    fail "off-screen clamp: x stays reachable" "$rx" "<=760"
+fi
+
+echo
+if [ "$FAIL" -ne 0 ]; then
+    echo "---- frwm log ----"
+    cat frwm.log
+    echo "---- A log ----"
+    tail -5 a.log
+    echo "---- B log ----"
+    tail -5 b.log
+fi
+echo "---- $PASS passed, $FAIL failed ----"
+[ "$FAIL" -eq 0 ]

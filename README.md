@@ -1,107 +1,130 @@
-# rwm
+# frwm — Fix RWM
 
-A minimal X11 window manager written in C and Xlib, designed as a learning
-project. It implements the classic essentials of a window manager in a single
-file: frame-based reparenting, moving and resizing windows, focus management,
-and graceful window closing.
+A fork of [`rwm`](https://github.com/Rainy101112/rwm) that keeps the original idea
+(**one C file, Xlib only, no decorations, no taskbar, no config file**) and fixes
+what made it hostile to use and wrong on the wire.
 
-## Features
+Upstream `rwm` is 543 lines. It reparents windows into frames and does almost
+nothing else: three keyboard grabs (`Alt+F4`, `Alt+q`, `Alt+Tab`), no ICCCM
+`ConfigureNotify` after a WM-initiated move, no `WM_STATE`, no EWMH at all. You
+can only close a window if you remember the key, you cannot move or resize
+without a mouse, and a client that moves itself ends up at double the offset it
+asked for.
 
-- Reparents every top-level window into a bordered frame; the focused window
-  gets a red border, unfocused ones get a black border
-- Move and resize windows interactively:
-  - `Alt+LeftDrag` — move
-  - `Alt+RightDrag` — resize (anchored at the top-left corner)
-- Input focus follows the pointer; `Alt+Tab` cycles focus through all windows
-- `Alt+F4` / `Alt+Q` closes the focused window (prefers the
-  `WM_DELETE_WINDOW` protocol so applications can exit gracefully)
-- Sets the desktop background color on startup (default `gray30`, see
-  `BG_COLOR` in `main.c`)
-- Detects and handles clients that exit or hide themselves, and manages
-  windows that already exist at startup
-- Refuses to start (with a clear error) if another window manager is running
-- Key grabs include all lock-modifier combinations, so NumLock/CapsLock do
-  not break the shortcuts
+frwm is the same program with those defects repaired and the missing keyboard
+paths added. It is still ~850 lines in one file with one dependency; it is not a
+desktop environment and is not trying to become one.
 
-## Requirements
+---
 
-- A C compiler, `make`, and X11 development files
-- For `make test`: Xephyr and xterm
-
-Debian/Ubuntu:
+## Quick start
 
 ```sh
-sudo apt install gcc make libx11-dev xserver-xephyr xterm
+make            # build ./frwm
+./frwm          # run it (needs an X server; inside Xephyr/Xvfb works fine)
+make test       # headless self-test in a throwaway Xvfb (24 assertions)
 ```
 
-## Build
+Exit with `Ctrl+C` in the terminal you started it from, or `Alt+F4` on an empty
+desktop area (there is no other way out — see *Deliberately missing*).
 
-```sh
-make          # builds ./rwm
-make static   # builds ./rwm-static, fully statically linked
-make clean    # removes build artifacts
+## Keys and mouse
+
+| Binding | Action |
+|---|---|
+| `Alt+LeftDrag` | move window |
+| `Alt+RightDrag` | resize window (bottom-right anchored) |
+| `Alt+←/→/↑/↓` | move window by 16 px |
+| `Alt+Shift+←/→/↑/↓` | resize window by 16 px |
+| `Alt+Tab` / `Alt+Shift+Tab` | cycle focus forward / backward |
+| `Alt+F4`, `Alt+Q` | close focused window (falls back to the window under the pointer) |
+| click | focus |
+
+Focus follows the pointer, with one deliberate exception: after a keyboard focus
+change (`Alt+Tab`) the new focus is kept **until the pointer actually moves**, so
+`Alt+Tab` does not instantly undo itself the way it does in upstream.
+
+## What was broken upstream, and what the fix was
+
+**1. `ConfigureRequest` applied the frame offset twice.** Upstream did
+`XConfigureWindow(client, r->x, r->y)` and then moved the frame to
+`wa.x - BORDER_W`; since the client is already a child of the frame, its
+coordinates are frame-relative and the offset got applied twice. Measured on
+upstream: `xdotool windowmove <client> 300 200` → client absolute position
+**600,400**, frame at 297,197. The real root cause is a missing piece of ICCCM
+4.1.5 — after the WM moves a reparented client it must send a synthetic
+`ConfigureNotify` carrying the **root-relative** geometry — so upstream bolted
+on "move the frame to wherever the client says" and paid for it with the double
+offset.
+
+frwm keeps managed clients pinned at `(0,0)` inside their frame, moves only the
+frame, and sends the synthetic `ConfigureNotify` with root coordinates. Measured
+after the fix: `windowmove 300 200` → client at **300,200**, and the client
+receives `ConfigureNotify x=300 y=200`, matching what `xwininfo` reports.
+
+**2. The error handler swallowed everything.** Upstream's handler returned 0 for
+every error, including ones that mean "this WM is not going to work". frwm stays
+quiet only for the expected `BadWindow`/`BadMatch`/`BadDrawable`/`BadValue`
+during map/unmap races and keeps `BadAccess` on `ChangeWindowAttributes` fatal
+(that is the "another WM is already running" case), printing anything else.
+
+**3. Nothing was reachable without a mouse.** Added the arrow-key move/resize
+bindings above, `Alt+Shift+Tab`, and a close that falls back to the pointer when
+focus is nowhere (focus can legitimately be `None`).
+
+**4. A window could be dragged completely off-screen.** `EDGE_KEEP` (40 px) is
+now left reachable on every side.
+
+**5. Missing ICCCM/EWMH contract.** Now published/honoured: `WM_STATE`
+(`NormalState`/`WithdrawnState`), `WM_TAKE_FOCUS` (message *and* `XSetInputFocus`,
+because clients disagree about which one they obey), `PMinSize`/`PMaxSize` while
+resizing, and the EWMH minimum `_NET_SUPPORTED`, `_NET_CLIENT_LIST`,
+`_NET_ACTIVE_WINDOW` (including honouring `_NET_ACTIVE_WINDOW` client messages),
+so panel/taskbar/switcher/screen-recorder code can see what is going on.
+
+Everything upstream got right is kept: reparenting into frames,
+`XAddToSaveSet`, the `BadAccess` probe for an existing WM, the Alt/Lock modifier
+combination set (CapsLock/NumLock/ScrollLock × Alt, eight grabs per key), and
+`WM_DELETE_WINDOW` before `XKillClient`.
+
+## Deliberately missing (this is the point of the fork)
+
+No title bar, no window buttons, no taskbar, no workspaces, no config file, no
+`PResizeInc` (terminals resize in pixel steps, not character cells), single
+screen only (`DefaultScreen`), no `_NET_WM_STATE` / `_NET_CLIENT_LIST_STACKING`.
+If you want those, use a WM that has them; frwm stays a 850-line single file.
+
+## Self-test
+
+`make test` starts `Xvfb :9`, runs `./frwm`, drives it with `xdotool`, and
+asserts on `xwininfo`/`xprop`/the test client's own event log. Last run:
+
+```
+24 passed, 0 failed
 ```
 
-The static target uses `pkg-config --static` to resolve the full X11
-dependency chain. It also requires the static archives (`libx11-dev`,
-`libxcb1-dev`, `libxau-dev`, `libxdmcp-dev`); a friendly error is printed if
-they are missing.
+covering: frame geometry, drag move/resize deltas, the `ConfigureRequest`
+regression, synthetic `ConfigureNotify`, `Alt+Tab` focus and its
+pointer-at-rest behaviour, focus returning on pointer motion, every arrow
+binding, `WM_DELETE_WINDOW` delivery, `_NET_CLIENT_LIST`,
+`_NET_ACTIVE_WINDOW`, `WM_STATE`, `PMinSize` clamping, and the off-screen clamp.
 
-## Test
-
-```sh
-make test
-```
-
-This starts Xephyr on `DISPLAY=:1`, launches rwm inside it together with two
-xterms (one shows a cheat sheet), and cleans everything up when you press
-`Ctrl+C` in the terminal where you ran it.
-
-Shortcuts inside the test session:
-
-| Shortcut            | Action                          |
-| ------------------- | ------------------------------- |
-| `Alt+LeftDrag`      | Move window                     |
-| `Alt+RightDrag`     | Resize window                   |
-| `Alt+Tab`           | Cycle focus                     |
-| `Alt+F4` / `Alt+Q`  | Close focused window            |
-
-> Run on a real display only if no other window manager is active (e.g. from
-> a bare `startx`); rwm will detect and refuse to run alongside another WM.
-
-## How it works
-
-`main.c` follows the structure every small WM shares:
-
-1. **Connect & take over** — open the display, select
-   `SubstructureRedirectMask` on the root window so map/configure requests of
-   top-level windows are redirected to rwm instead of being executed by the
-   server.
-2. **Grab bindings** — `Alt` + mouse buttons and keys are grabbed on the root
-   window. Grabs match the modifier state *exactly*, so rwm detects the real
-   modifier bits of `Alt`, `CapsLock`, `NumLock` and `ScrollLock` from the
-   keymap and grabs every `Alt+lock` combination. `owner_events=False` makes
-   all drag events report to root with root coordinates.
-3. **Manage windows** — on `MapRequest`, each new client window is reparented
-   into a frame window (the client sits inside the frame's border) and added
-   to a small linked list. The frame intercepts the client's future requests,
-   and the client is put into the X save set so it survives an rwm crash.
-4. **Event loop** — move/resize are computed from the pointer deltas recorded
-   at `ButtonPress`; `ConfigureRequest` is forwarded to the client with the
-   frame following along; `UnmapNotify`/`DestroyNotify` keep the frame and the
-   window list in sync; `EnterNotify` provides focus-follows-pointer.
-
-The design follows the spirit of [tinywm](http://incise.org/tinywm.html).
-
-## Limitations
-
-- No decorations, titlebars, taskbar, workspaces or EWMH support — stacking
-  is manual (`Alt+Tab` raises)
-- Resize is bottom-right-only and ignores per-window size hints
-- No restart/reload support; rwm is killed to exit
-- The desktop background is set as a plain color; wallpaper tools (`feh`,
-  `xsetroot`) expect a Pixmap in the `_XROOTPMAP_ID` property instead
+`tests/fclient.c` is the test client (`plain` / `nocm` / `keys` / `hints`) — it
+prints every event it receives, so the tests assert on what the WM actually did
+rather than on what it was supposed to do.
 
 ## License
 
-Written as a learning exercise; use it however you like.
+BSD-3-Clause, same as upstream. `LICENSE` keeps
+`Copyright (c) 2026, Rainy101112` and adds the fork's copyright line.
+
+---
+
+## 中文摘要
+
+`frwm` 是 `Rainy101112/rwm` 的分叉（Fix RWM）。定位不变：单文件、只用 Xlib、无边框装饰、无任务栏、无配置文件；改的是"能不能用"和"合不合协议"。
+
+- **真 bug**：上游 `ConfigureRequest` 把 frame 偏移算了两遍（客户端在 frame 里坐标本就是相对的），`windowmove 300 200` 实际落在 **600,400**；根因是漏了 ICCCM 4.1.5 要求的 synthetic `ConfigureNotify`。现已改为客户端钉在 frame 的 (0,0)、只移动 frame、补发根坐标通知，实测落在 **300,200**。
+- **人机工程**：新增 `Alt+方向键` 移动、`Alt+Shift+方向键` 缩放、`Alt+Shift+Tab` 反向切换、焦点为空时 `Alt+F4` 关指针下的窗口，以及"键盘换焦后指针不动就不抢回焦点"（否则 `Alt+Tab` 立刻被 EnterNotify 撤销）。
+- **协议**：补 `WM_STATE`、`WM_TAKE_FOCUS`、`PMinSize/PMaxSize` 钳制、离屏钳制，以及 EWMH 三件套 `_NET_SUPPORTED/_NET_CLIENT_LIST/_NET_ACTIVE_WINDOW`。
+- **不做**：标题栏、任务栏、工作区、配置文件、`PResizeInc`、多屏——保持原来的极简定位。

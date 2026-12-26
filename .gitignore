@@ -53,3 +53,9 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# frwm build outputs and test logs
+/frwm
+/frwm-static
+/tests/fclient
+*.log
