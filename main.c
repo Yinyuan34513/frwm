@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdarg.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -130,14 +131,35 @@ static pid_t nested_pid;
  * pointer really moves, otherwise the very next EnterNotify undoes Alt+Tab. */
 static int hold_focus_until_motion;
 
+/* -d / --debug (or FRWM_DEBUG=1): say what the WM does with every window.
+ * "Nothing is managed" is otherwise indistinguishable from "nothing was ever
+ * mapped here", so the WM explains itself instead of leaving the user to
+ * guess which display it is on. */
+static int debug_on;
+
 /* ---- forward declarations ---- */
 
+static void dbg(const char *fmt, ...);
+static void audit_root(const char *why);
 static void kill_started(void);
 static void set_focus(Client *c);
 static void send_synthetic_configure(Client *c);
 static void net_client_list_update(void);
 
 /* ---- helpers ---- */
+
+static void dbg(const char *fmt, ...) {
+    va_list ap;
+
+    if (!debug_on)
+        return;
+    fprintf(stderr, "frwm[debug]: ");
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
 
 /* X error handler. BadAccess on SubstructureRedirect means another WM owns the
  * screen. Everything else is a race we expect (a window may vanish between a
@@ -146,7 +168,12 @@ static void net_client_list_update(void);
 static int on_x_error(Display *d, XErrorEvent *e) {
     (void)d;
     if (e->error_code == BadAccess && e->request_code == X_ChangeWindowAttributes) {
-        fprintf(stderr, "frwm: an existing window manager is running.\n");
+        fprintf(stderr, "frwm: this display already has a window manager "
+                        "(SubstructureRedirect is taken), so no window here can "
+                        "be managed by frwm.\n"
+                        "      quit that WM first, or run frwm on a bare server:\n"
+                        "        frwm --nested 1024x768     # in a window\n"
+                        "        Xvfb :9 & DISPLAY=:9 frwm   # or frwm --headless\n");
         exit(1);
     }
     if (e->error_code == BadWindow || e->error_code == BadMatch ||
@@ -672,9 +699,12 @@ static void manage(Window w) {
     XWindowAttributes wa;
     Window frame;
 
-    if (!XGetWindowAttributes(dpy, w, &wa))
+    if (!XGetWindowAttributes(dpy, w, &wa)) {
+        dbg("skip 0x%lx: XGetWindowAttributes failed (window vanished?)", w);
         return;
+    }
     if (wa.override_redirect) {
+        dbg("skip 0x%lx: override_redirect, mapping unmapped", w);
         XMapWindow(dpy, w);
         return;
     }
@@ -691,6 +721,8 @@ static void manage(Window w) {
 
     XAddToSaveSet(dpy, w);
     XReparentWindow(dpy, w, frame, 0, 0);
+    if (wa.border_width)
+        XSetWindowBorderWidth(dpy, w, 0);   /* else the client sits off-centre */
     add_client(w, frame);
 
     XMapWindow(dpy, frame);
@@ -698,6 +730,37 @@ static void manage(Window w) {
     wm_state_set(w, NormalState);
     net_client_list_update();
     set_focus(find_client(w));
+    dbg("managed 0x%lx -> frame 0x%lx (%dx%d%+d%+d, client border %d -> 0)",
+        w, frame, wa.width, wa.height, wa.x, wa.y, wa.border_width);
+}
+
+/* Report what is on screen, so "no window is managed" can be diagnosed from
+ * the log: every child of root that is not one of our frames is named, with
+ * the reason it was left alone. Called at startup and on every new client. */
+static void audit_root(const char *why) {
+    Window r, parent, *children;
+    unsigned int n, i, framed = 0, other = 0;
+
+    if (!XQueryTree(dpy, root, &r, &parent, &children, &n))
+        return;
+    for (i = 0; i < n; i++) {
+        XWindowAttributes wa;
+
+        if (find_frame(children[i])) {
+            framed++;
+            continue;
+        }
+        other++;
+        if (XGetWindowAttributes(dpy, children[i], &wa))
+            dbg("%s: child 0x%lx is NOT framed (override_redirect=%d "
+                "map_state=%d %dx%d%+d%+d)", why, children[i],
+                wa.override_redirect, wa.map_state, wa.width, wa.height,
+                wa.x, wa.y);
+    }
+    if (children)
+        XFree(children);
+    dbg("%s: %u framed window(s), %u other child(ren) of root 0x%lx",
+        why, framed, other, root);
 }
 
 static void scan_existing(void) {
@@ -1167,6 +1230,12 @@ static void usage(FILE *out) {
 "  -c, --config PATH      read settings from PATH instead of the default\n"
 "                         search (./frwm.cfg, $XDG_CONFIG_HOME/frwm/frwm.cfg,\n"
 "                         ~/.config/frwm/frwm.cfg, ~/.frwm.cfg).\n"
+"  -d, --debug            log what happens to every window to stderr: which\n"
+"                         display and root were taken over, each MapRequest,\n"
+"                         each window managed or skipped and why, and a list\n"
+"                         of root children that are not framed. Also enabled\n"
+"                         by FRWM_DEBUG=1. Use this first if windows seem\n"
+"                         not to be managed at all.\n"
 "\n"
 "config (frwm.cfg):\n"
 "  desktop COLOR          background            border N      frame width 0..32\n"
@@ -1332,6 +1401,12 @@ int main(int argc, char **argv) {
     const char *config_arg = NULL;
     int nested_kind = SRV_WINDOW;
 
+    {
+        const char *d = getenv("FRWM_DEBUG");
+        if (d && *d && strcmp(d, "0"))
+            debug_on = 1;
+    }
+
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
@@ -1346,6 +1421,8 @@ int main(int argc, char **argv) {
                 return 2;
             }
             config_arg = argv[++i];
+        } else if (!strcmp(a, "-d") || !strcmp(a, "--debug")) {
+            debug_on = 1;
         } else if (!strcmp(a, "-n") || !strcmp(a, "--nested") ||
                    !strcmp(a, "-H") || !strcmp(a, "--headless")) {
             nested_kind = (a[1] == 'H' || a[2] == 'h') ? SRV_HEADLESS
@@ -1441,11 +1518,20 @@ int main(int argc, char **argv) {
     scan_existing();
     launch_start_commands();
 
+    dbg("display=%s screen=%d root=0x%lx screen=%dx%d",
+        DisplayString(dpy), screen, root, DisplayWidth(dpy, screen),
+        DisplayHeight(dpy, screen));
+    audit_root("startup");
+
     if (config_path_used)
         printf("frwm: config %s (border=%d, key_step=%d, edge_keep=%d, "
                "desktop=%s, cursor=%s, start=%d)\n",
                config_path_used, border_w, key_step, edge_keep, bg_color,
                cursor_name, n_start);
+    if (border_w == 0)
+        fprintf(stderr, "frwm: warning: border 0 from the config: windows get "
+                        "no visible frame, which looks exactly like \"nothing "
+                        "is managed\". Use at least 1 (default 3).\n");
     printf("frwm: altmask=0x%x lockmasks={0x%x, 0x%x, 0x%x} cursor=0x%lx\n",
            altmask, lockmasks[0], lockmasks[1], lockmasks[2],
            (unsigned long)ptr_cursor);
@@ -1464,6 +1550,8 @@ int main(int argc, char **argv) {
         switch (ev.type) {
             case MapRequest: {
                 Client *c = find_client(ev.xmaprequest.window);
+                dbg("MapRequest 0x%lx (%s)", ev.xmaprequest.window,
+                    c ? "known client, re-mapping" : "new client");
                 if (c) {
                     XMapWindow(dpy, c->frame);
                     XMapWindow(dpy, c->window);

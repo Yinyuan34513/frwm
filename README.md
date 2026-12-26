@@ -30,7 +30,8 @@ make                          # build ./frwm
 ./frwm                        # manage the current $DISPLAY
 ./frwm --nested 1280x800      # or run nested, inside Xephyr, without touching your session
 ./frwm --help                 # options and key bindings
-make test                     # headless self-test, 31 assertions
+make test                     # headless self-test, 46 assertions
+./frwm -d                     # say what happens to every window
 ```
 
 Exit with `Ctrl+C` in the terminal you started it from, or `Alt+F4` on an empty
@@ -81,7 +82,8 @@ with the paragraph below is intentional and documented.
 ## Command line
 
 ```
-frwm [-h|--help] [-v|--version] [-n|--nested [GEOM]]
+frwm [-h|--help] [-v|--version] [-n|--nested [GEOM]] [-H|--headless [GEOM]]
+     [-c|--config PATH] [-d|--debug]
 ```
 
 `--nested` starts `Xephyr` on the first free display number (`Xvfb` if Xephyr
@@ -95,6 +97,32 @@ frwm: nested display :1 (1280x800x24)
 so the clients you want to test go in with `DISPLAY=:1 foo`. The server is
 killed when frwm exits (SIGINT/SIGTERM or `Exit frwm` in the menu). `GEOM` is
 `WIDTHxHEIGHT[xDEPTH]` and defaults to `1024x768x24`.
+
+### Diagnosing "nothing is managed"
+
+If windows come up without a frame, run frwm with `-d` (or `FRWM_DEBUG=1`). It
+answers the four questions a screenshot cannot:
+
+```
+frwm[debug]: display=:0 screen=0 root=0x50d screen=1920x1080
+frwm[debug]: startup: 0 framed window(s), 0 other child(ren) of root 0x50d
+frwm[debug]: MapRequest 0x400001 (new client)
+frwm[debug]: managed 0x400001 -> frame 0x200005 (300x200+60+60, client border 0 -> 0)
+frwm[debug]: startup: child 0x600002 is NOT framed (override_redirect=1 map_state=2 200x40+10+10)
+```
+
+- **nothing after `display=`** — frwm died before the loop; look above it.
+- **`already has a window manager (SubstructureRedirect is taken)`** — the
+  display you pointed at already has a WM (your desktop), so this WM cannot own
+  any window there. That is not a bug in frwm: quit that WM, use `--nested`,
+  or use `--headless` on a throwaway server.
+- **`MapRequest` appears but no `managed`** — read the `skip` line: an
+  `override_redirect` window is a menu/tooltip and is *supposed* to stay
+  unframed.
+- **neither appears** — the client never mapped on this display; check that the
+  app got the same `$DISPLAY` frwm printed.
+- **`border 0 from the config`** — your `frwm.cfg` asked for frames of zero
+  width, so there is nothing visible to see around windows.
 
 ## Keys and mouse
 
@@ -184,6 +212,23 @@ driver never allocates a cursor (hardware cursor unavailable and `SWCursor`
 off, or the server was started with `-nocursor`), the pointer is invisible on
 every window and no WM can change that.
 
+**7. A client that had its own border width was framed off-centre.** Upstream
+reparented the client without touching its border, so a client created with
+`XCreateSimpleWindow(..., 2, ...)` kept a 2 px border *inside* a 3 px frame:
+the border painted over the frame and the client sat 2 px off the frame's inner
+edge. frwm zeroes the client border after reparenting. Measured with a client
+built with border 2: before, client border stayed **2** and its inner origin sat
+at 83 with the frame at 80; after, client border is **0**, client origin 83,
+frame 206 = 200 + 2×3, i.e. exactly centred.
+
+**8. "No window is managed" was unanswerable.** frwm now has `-d/--debug`
+(`FRWM_DEBUG=1`): it prints the display and root it took over, every
+`MapRequest`, every window it framed (with the frame id), every child of root it
+deliberately left alone and why, and the startup audit count. If the display
+already has a WM, the error message says so explicitly and offers `--nested` /
+`--headless` instead of a bare sentence. A `border 0` config entry now warns
+that frames become invisible.
+
 Everything upstream got right is kept: reparenting into frames,
 `XAddToSaveSet`, the `BadAccess` probe for an existing WM, the Alt/Lock modifier
 combination set (CapsLock/NumLock/ScrollLock × Alt, eight grabs per key), and
@@ -195,7 +240,8 @@ No title bar, no window buttons, no taskbar, no workspaces, no config
 *language* (a flat key/value file only, see above), no `PResizeInc` (terminals
 resize in pixel steps, not character cells), single screen only
 (`DefaultScreen`), no `_NET_WM_STATE` / `_NET_CLIENT_LIST_STACKING`.
-If you want those, use a WM that has them; frwm stays a 850-line single file.
+If you want those, use a WM that has them; frwm stays a single file of a
+little over 1,800 lines.
 
 ## Self-test
 
@@ -203,7 +249,7 @@ If you want those, use a WM that has them; frwm stays a 850-line single file.
 asserts on `xwininfo`/`xprop`/the test client's own event log. Last run:
 
 ```
-39 passed, 0 failed
+46 passed, 0 failed
 ```
 
 covering: frame geometry, drag move/resize deltas, the `ConfigureRequest`

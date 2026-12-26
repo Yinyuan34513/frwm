@@ -316,6 +316,46 @@ else
 fi
 rm -f cfg-test.cfg cfg-bad.cfg cfg.png cfg.log
 
+# ---- 12. diagnostics: "windows are not managed" must be answerable ---------
+DISPLAY=$D "$DIR/frwm" --help | grep -q -- "--debug" \
+    && pass "cli: --debug is documented" \
+    || fail "cli: --debug is documented" "missing" "in --help"
+
+if DISPLAY=$D "$DIR/frwm" 2>&1 | grep -q "already has a window manager"; then
+    pass "diag: an occupied display is named instead of ignored"
+else
+    fail "diag: an occupied display is named" "no message" "already has a window manager"
+fi
+
+Xvfb :8 -screen 0 640x480x24 >/dev/null 2>&1 &
+sleep 1.2
+DISPLAY=:8 "$DIR/frwm" -d > diag.log 2>&1 &
+sleep 1.0
+DISPLAY=:8 tests/fclient D plain >/dev/null 2>&1 &
+sleep 1.2
+grep -q "root=0x" diag.log \
+    && pass "diag: -d names the display and root it took over" \
+    || fail "diag: -d names display and root" "$(head -1 diag.log)" "root=0x..."
+grep -q "startup: .* framed window" diag.log \
+    && pass "diag: -d runs the startup audit" \
+    || fail "diag: -d runs the startup audit" "none" "startup: N framed"
+grep -q "MapRequest 0x" diag.log \
+    && pass "diag: -d logs the MapRequest" \
+    || fail "diag: -d logs the MapRequest" "none" "MapRequest 0x..."
+grep -q "managed 0x.*-> frame 0x" diag.log \
+    && pass "diag: -d logs the frame the client went into" \
+    || fail "diag: -d logs the frame" "none" "managed 0x... -> frame 0x..."
+pkill -x frwm 2>/dev/null; sleep 0.5
+
+printf 'border 0\n' > cfg-b0.cfg
+if timeout 3 env DISPLAY=:8 "$DIR/frwm" -c cfg-b0.cfg 2>&1 | grep -q "border 0 from the config"; then
+    pass "diag: border 0 warns that frames become invisible"
+else
+    fail "diag: border 0 warns" "no warning" "border 0 from the config"
+fi
+pkill -x frwm 2>/dev/null; pkill -x Xvfb 2>/dev/null
+rm -f diag.log cfg-b0.cfg
+
 echo
 if [ "$FAIL" -ne 0 ]; then
     echo "---- frwm log ----"
