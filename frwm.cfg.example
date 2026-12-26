@@ -1,0 +1,21 @@
+# frwm.cfg -- optional. frwm runs on its defaults if this file is absent.
+#
+# Looked up in this order: ./frwm.cfg, $XDG_CONFIG_HOME/frwm/frwm.cfg,
+# ~/.config/frwm/frwm.cfg, ~/.frwm.cfg.  Override with: frwm --config PATH
+#
+# One "setting value" per line. '#' or ';' starts a comment line.
+# Unknown settings are reported on stderr and ignored - they are not fatal.
+
+desktop        gray30        # root background: X colour name or #rrggbb
+border         3              # frame border in pixels, 0..32
+normal_border  black          # unfocused frame colour
+focus_border   red            # focused frame colour
+key_step       16             # pixels per Alt+arrow press, 1..400
+edge_keep      40             # px of the frame that always stay on screen
+cursor         left_ptr       # left_ptr, xterm, hand1, fleur, watch, ...
+menu_font      fixed          # core font used by the root menu
+
+# Programs to launch once the screen is managed (up to 8). Each line runs
+# through /bin/sh -c, so quoting and arguments are up to you.
+# start xterm -e top
+# start xclock -geometry 120x120+20+20

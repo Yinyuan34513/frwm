@@ -223,28 +223,98 @@ else
 fi
 eq "cli: --version" "$("$DIR/frwm" --version)" "frwm 0.2"
 
-DISPLAY=$D "$DIR/frwm" --nested 320x240 > nested.log 2>&1 &
+# --nested must open a real window, so with no Xephyr/Xnest in PATH it has to
+# refuse instead of quietly starting an invisible Xvfb.
+out=$(PATH=/nonexistent DISPLAY=$D "$DIR/frwm" --nested 320x240 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && echo "$out" | grep -q 'needs Xephyr'; then
+    pass "cli: --nested refuses to fall back to an invisible screen"
+else
+    fail "cli: --nested refuses to fall back to an invisible screen" \
+         "rc=$rc $out" "non-zero + hint"
+fi
+
+DISPLAY=$D "$DIR/frwm" --headless 320x240 > nested.log 2>&1 &
 NPID=$!
 sleep 3
-ND=$(sed -n 's/.*nested display \(:[0-9]*\).*/\1/p' nested.log | head -1)
+ND=$(sed -n 's/.*display \(:[0-9]*\) .*/\1/p' nested.log | head -1)
 if [ -n "$ND" ]; then
-    pass "nested: started a server ($ND)"
+    pass "headless: started a server ($ND)"
 else
-    fail "nested: started a server" "$(cat nested.log)" "a display"
+    fail "headless: started a server" "$(cat nested.log)" "a display"
 fi
 if [ -n "$ND" ] && DISPLAY=$ND xprop -root _NET_SUPPORTED 2>/dev/null | grep -q _NET_SUPPORTED; then
-    pass "nested: frwm manages that display"
+    pass "headless: frwm manages that display"
 else
-    fail "nested: frwm manages that display" "no _NET_SUPPORTED on $ND" "EWMH atoms"
+    fail "headless: frwm manages that display" "no _NET_SUPPORTED on $ND" "EWMH atoms"
 fi
 kill $NPID 2>/dev/null
 sleep 1.5
 if [ -n "$ND" ] && ! DISPLAY=$ND xwininfo -root >/dev/null 2>&1; then
-    pass "nested: server is torn down when frwm exits"
+    pass "headless: server is torn down when frwm exits"
 else
-    fail "nested: server is torn down when frwm exits" "$ND still answers" "gone"
+    fail "headless: server is torn down when frwm exits" "$ND still answers" "gone"
 fi
 rm -f nested.log
+
+# ---- 14. frwm.cfg ---------------------------------------------------------
+pkill -x fclient 2>/dev/null
+pkill -x frwm 2>/dev/null
+sleep 0.8
+cat > cfg-test.cfg <<'CFG'
+desktop navy
+border 6
+key_step 32
+start tests/fclient S plain
+CFG
+DISPLAY=$D "$DIR/frwm" --config cfg-test.cfg > cfg.log 2>&1 &
+sleep 2.5
+if grep -q "config cfg-test.cfg" cfg.log; then
+    pass "cfg: --config is read and the values are reported"
+else
+    fail "cfg: --config is read and the values are reported" \
+         "$(head -2 cfg.log)" "config cfg-test.cfg ..."
+fi
+S=$(DISPLAY=$D xdotool search --name '^S$' | head -1)
+if [ -n "$S" ]; then
+    pass "cfg: 'start' program is launched and managed"
+else
+    fail "cfg: 'start' program is launched and managed" "no window S" "a client"
+fi
+if [ -n "$S" ]; then
+    SFRAME=$(DISPLAY=$D xwininfo -id "$S" -tree | awk '/Parent window id/{print $4}')
+    eq "cfg: border 6 -> frame = client + 12" "$(geo_w "$SFRAME")" \
+       "$(( $(geo_w "$S") + 12 ))"
+    point_at "$S"; sleep 0.4
+    kx=$(abs_x "$S")
+    DISPLAY=$D xdotool keydown alt key Right keyup alt; sleep 0.4
+    eq "cfg: key_step 32 moves 32 px" "$(( $(abs_x "$S") - kx ))" 32
+fi
+
+DISPLAY=$D import -window root cfg.png 2>/dev/null
+if [ -f cfg.png ] && python3 -c "
+import sys
+from PIL import Image
+im = Image.open('cfg.png').convert('RGB')
+sys.exit(0 if im.getpixel((8, 590)) == (0, 0, 128) else 1)
+" 2>/dev/null; then
+    pass "cfg: desktop colour applied (navy)"
+else
+    fail "cfg: desktop colour applied (navy)" "wrong pixel" "0,0,128"
+fi
+
+printf 'nosuchsetting 1\n' > cfg-bad.cfg
+if DISPLAY=$D "$DIR/frwm" --config cfg-bad.cfg 2>&1 | grep -q "unknown setting"; then
+    pass "cfg: unknown setting is reported and ignored"
+else
+    fail "cfg: unknown setting is reported and ignored" "no warning" "warning"
+fi
+if ! DISPLAY=$D "$DIR/frwm" --config /nonexistent/frwm.cfg >/dev/null 2>&1; then
+    pass "cfg: a missing --config path is fatal"
+else
+    fail "cfg: a missing --config path is fatal" "exit 0" "non-zero"
+fi
+rm -f cfg-test.cfg cfg-bad.cfg cfg.png cfg.log
 
 echo
 if [ "$FAIL" -ne 0 ]; then

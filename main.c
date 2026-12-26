@@ -1,6 +1,8 @@
 /* frwm - a minimal, humane X11 window manager
  *
  * Fork of rwm (https://github.com/Rainy101112/rwm), BSD-3-Clause.
+ * Note: rwm is the X11 window manager. Rainy101112/rvm, one letter away, is a
+ * cross-platform virtual machine (MIT) and has nothing to do with this.
  * Same shape as upstream on purpose: one C file, Xlib only, no decorations,
  * no taskbar, no configuration language. What changed is that the ICCCM
  * contract is now honoured and every window operation is reachable from the
@@ -39,13 +41,8 @@
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 
-#define BG_COLOR   "gray30"  /* desktop background color (name or "#rrggbb") */
-
-#define BORDER_W   3    /* frame border width in pixels */
 #define MIN_W      50   /* fallback minimum width/height while resizing */
 #define MIN_H      50
-#define KEY_STEP   16   /* pixels moved/resized per arrow key press */
-#define EDGE_KEEP  40   /* always leave this much of a window on screen */
 
 #define DRAG_MOVE   0
 #define DRAG_RESIZE 1
@@ -113,6 +110,16 @@ static XFontStruct *menu_font;
 static GC menu_gc;
 static unsigned long menu_bg, menu_fg, menu_hl, menu_sep, menu_edge;
 
+/* Everything below can be overridden from frwm.cfg; these are the defaults. */
+static int border_w = 3;                  /* frame border width in pixels */
+static int key_step = 16;                 /* pixels per arrow key press */
+static int edge_keep = 40;                /* always leave this much on screen */
+static const char *bg_color = "gray30";   /* desktop colour, name or #rrggbb */
+static const char *normal_border_name = "black";
+static const char *focus_border_name = "red";
+static const char *cursor_name = "left_ptr";
+static const char *menu_font_name = "fixed";
+
 static unsigned int altmask;
 static unsigned int lockmasks[3];
 
@@ -125,6 +132,7 @@ static int hold_focus_until_motion;
 
 /* ---- forward declarations ---- */
 
+static void kill_started(void);
 static void set_focus(Client *c);
 static void send_synthetic_configure(Client *c);
 static void net_client_list_update(void);
@@ -151,6 +159,7 @@ static int on_x_error(Display *d, XErrorEvent *e) {
 
 static void on_signal(int sig) {
     (void)sig;
+    kill_started();
     if (nested_pid > 0)
         kill(nested_pid, SIGTERM);
     _exit(0);           /* the server reparents saved-set clients back to root */
@@ -187,12 +196,38 @@ static unsigned long lookup_color(const char *name, unsigned long fallback) {
  * cursor of 0 is exactly the value that means "draw no pointer", so the failure
  * is silent and looks like a broken window manager. Fall back to a hand-drawn
  * 8x12 arrow, which needs nothing but a bitmap. */
+static int cursor_shape(const char *name) {
+    static const struct {
+        const char *name;
+        int shape;
+    } table[] = {
+        {"left_ptr", XC_left_ptr},
+        {"top_left_arrow", XC_top_left_arrow},
+        {"xterm", XC_xterm},
+        {"crosshair", XC_crosshair},
+        {"hand1", XC_hand1},
+        {"hand2", XC_hand2},
+        {"fleur", XC_fleur},
+        {"watch", XC_watch},
+        {"dotbox", XC_dotbox},
+        {"sb_h_double_arrow", XC_sb_h_double_arrow},
+        {"sb_v_double_arrow", XC_sb_v_double_arrow},
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(table) / sizeof(table[0]); i++)
+        if (!strcmp(name, table[i].name))
+            return table[i].shape;
+    fprintf(stderr, "frwm: unknown cursor '%s', using left_ptr\n", name);
+    return XC_left_ptr;
+}
+
 static Cursor make_pointer_cursor(void) {
     static const unsigned char arrow[] = {
         0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC, 0xFE, 0xFF,
         0xF8, 0xD8, 0x88, 0x00,
     };
-    Cursor c = XCreateFontCursor(dpy, XC_left_ptr);
+    Cursor c = XCreateFontCursor(dpy, cursor_shape(cursor_name));
     Pixmap src, mask;
     XColor black, white;
     Colormap cmap = DefaultColormap(dpy, screen);
@@ -285,20 +320,20 @@ static Client *client_from_window(Window w) {
 static int screen_w(void) { return DisplayWidth(dpy, screen); }
 static int screen_h(void) { return DisplayHeight(dpy, screen); }
 
-/* Keep at least EDGE_KEEP pixels of the frame reachable. A window can still be
+/* Keep at least edge_keep pixels of the frame reachable. A window can still be
  * pushed mostly off-screen, but never into a state where it cannot be grabbed
  * back with the mouse. */
 static int clamp_x(int x, int w) {
     int sw = screen_w();
-    if (x < EDGE_KEEP - w) x = EDGE_KEEP - w;
-    if (x > sw - EDGE_KEEP) x = sw - EDGE_KEEP;
+    if (x < edge_keep - w) x = edge_keep - w;
+    if (x > sw - edge_keep) x = sw - edge_keep;
     return x;
 }
 
 static int clamp_y(int y, int h) {
     int sh = screen_h();
-    if (y < EDGE_KEEP - h) y = EDGE_KEEP - h;
-    if (y > sh - EDGE_KEEP) y = sh - EDGE_KEEP;
+    if (y < edge_keep - h) y = edge_keep - h;
+    if (y > sh - edge_keep) y = sh - edge_keep;
     return y;
 }
 
@@ -320,8 +355,8 @@ static void send_synthetic_configure(Client *c) {
     ev.xconfigure.display = dpy;
     ev.xconfigure.event = c->window;
     ev.xconfigure.window = c->window;
-    ev.xconfigure.x = fa.x + BORDER_W;
-    ev.xconfigure.y = fa.y + BORDER_W;
+    ev.xconfigure.x = fa.x + border_w;
+    ev.xconfigure.y = fa.y + border_w;
     ev.xconfigure.width = ca.width;
     ev.xconfigure.height = ca.height;
     ev.xconfigure.border_width = 0;
@@ -454,8 +489,8 @@ static void resize_client(Client *c, int frame_w, int frame_h) {
     int cw, ch;
 
     size_hints(c->window, &minw, &minh, &maxw, &maxh);
-    cw = frame_w - 2 * BORDER_W;
-    ch = frame_h - 2 * BORDER_W;
+    cw = frame_w - 2 * border_w;
+    ch = frame_h - 2 * border_w;
     cw = MAX(cw, minw);
     ch = MAX(ch, minh);
     if (maxw)
@@ -463,8 +498,8 @@ static void resize_client(Client *c, int frame_w, int frame_h) {
     if (maxh)
         ch = MIN(ch, maxh);
     XResizeWindow(dpy, c->window, (unsigned int)cw, (unsigned int)ch);
-    XResizeWindow(dpy, c->frame, (unsigned int)(cw + 2 * BORDER_W),
-                  (unsigned int)(ch + 2 * BORDER_W));
+    XResizeWindow(dpy, c->frame, (unsigned int)(cw + 2 * border_w),
+                  (unsigned int)(ch + 2 * border_w));
     send_synthetic_configure(c);
 }
 
@@ -645,9 +680,9 @@ static void manage(Window w) {
     }
 
     frame = XCreateSimpleWindow(dpy, root, wa.x, wa.y,
-                                (unsigned int)(wa.width + 2 * BORDER_W),
-                                (unsigned int)(wa.height + 2 * BORDER_W),
-                                BORDER_W, normal_border, WhitePixel(dpy, screen));
+                                (unsigned int)(wa.width + 2 * border_w),
+                                (unsigned int)(wa.height + 2 * border_w),
+                                border_w, normal_border, WhitePixel(dpy, screen));
     XSelectInput(dpy, frame, SubstructureRedirectMask | SubstructureNotifyMask
                             | EnterWindowMask);
     XSelectInput(dpy, w, EnterWindowMask);
@@ -937,6 +972,177 @@ static void menu_open(int mx, int my) {
 
 /* ---- main ---- */
 
+/* ---- configuration file (frwm.cfg) ---- */
+
+/* Deliberately not a language: one "setting value" per line, '#' or ';' starts
+ * a comment line, unknown settings are reported and ignored. A missing file is
+ * not an error - frwm runs on its defaults. */
+
+#define MAX_START 8
+
+static char *start_cmds[MAX_START];
+static pid_t start_pids[MAX_START];
+static int n_start;
+static const char *config_path_used;
+
+static void rstrip(char *s) {
+    size_t n = strlen(s);
+
+    while (n && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' ||
+                 s[n - 1] == '\t'))
+        s[--n] = '\0';
+}
+
+static char *ltrim(char *s) {
+    while (*s == ' ' || *s == '\t')
+        s++;
+    return s;
+}
+
+static int set_int(const char *val, int lo, int hi, int *out) {
+    long v = strtol(val, NULL, 10);
+
+    if (v < lo || v > hi)
+        return 0;
+    *out = (int)v;
+    return 1;
+}
+
+static void apply_setting(const char *file, int line, char *key, char *val) {
+    if (!*val) {
+        fprintf(stderr, "frwm: %s:%d: '%s' needs a value\n", file, line, key);
+        return;
+    }
+    if (!strcmp(key, "desktop"))
+        bg_color = strdup(val);
+    else if (!strcmp(key, "normal_border"))
+        normal_border_name = strdup(val);
+    else if (!strcmp(key, "focus_border"))
+        focus_border_name = strdup(val);
+    else if (!strcmp(key, "cursor"))
+        cursor_name = strdup(val);
+    else if (!strcmp(key, "menu_font"))
+        menu_font_name = strdup(val);
+    else if (!strcmp(key, "border")) {
+        if (!set_int(val, 0, 32, &border_w))
+            fprintf(stderr, "frwm: %s:%d: border must be 0..32\n", file, line);
+    } else if (!strcmp(key, "key_step")) {
+        if (!set_int(val, 1, 400, &key_step))
+            fprintf(stderr, "frwm: %s:%d: key_step must be 1..400\n", file,
+                    line);
+    } else if (!strcmp(key, "edge_keep")) {
+        if (!set_int(val, 0, 500, &edge_keep))
+            fprintf(stderr, "frwm: %s:%d: edge_keep must be 0..500\n", file,
+                    line);
+    } else if (!strcmp(key, "start")) {
+        if (n_start < MAX_START)
+            start_cmds[n_start++] = strdup(val);
+        else
+            fprintf(stderr, "frwm: %s:%d: at most %d start commands\n", file,
+                    line, MAX_START);
+    } else {
+        fprintf(stderr, "frwm: %s:%d: unknown setting '%s' (ignored)\n", file,
+                line, key);
+    }
+}
+
+static int load_config(const char *path, int required) {
+    FILE *f = fopen(path, "r");
+    char buf[512];
+    int line = 0;
+
+    if (!f) {
+        if (required)
+            fprintf(stderr, "frwm: cannot read %s\n", path);
+        return 0;
+    }
+    while (fgets(buf, sizeof(buf), f)) {
+        char *key, *val, *sp;
+
+        line++;
+        rstrip(buf);
+        key = ltrim(buf);
+        if (!*key || *key == '#' || *key == ';')
+            continue;
+        for (sp = key; *sp && *sp != ' ' && *sp != '\t'; sp++)
+            ;
+        if (*sp) {
+            *sp = '\0';
+            val = ltrim(sp + 1);
+        } else {
+            val = sp;
+        }
+        apply_setting(path, line, key, val);
+    }
+    fclose(f);
+    config_path_used = path;
+    return 1;
+}
+
+/* ./frwm.cfg, then $XDG_CONFIG_HOME/frwm/frwm.cfg, then
+ * ~/.config/frwm/frwm.cfg, then ~/.frwm.cfg. First one that exists wins. */
+static const char *find_config(void) {
+    static char buf[512];
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    FILE *f;
+
+    if ((f = fopen("frwm.cfg", "r"))) {
+        fclose(f);
+        return "frwm.cfg";
+    }
+    if (xdg && *xdg) {
+        snprintf(buf, sizeof(buf), "%s/frwm/frwm.cfg", xdg);
+        if ((f = fopen(buf, "r"))) {
+            fclose(f);
+            return buf;
+        }
+    }
+    if (home && *home) {
+        snprintf(buf, sizeof(buf), "%s/.config/frwm/frwm.cfg", home);
+        if ((f = fopen(buf, "r"))) {
+            fclose(f);
+            return buf;
+        }
+        snprintf(buf, sizeof(buf), "%s/.frwm.cfg", home);
+        if ((f = fopen(buf, "r"))) {
+            fclose(f);
+            return buf;
+        }
+    }
+    return NULL;
+}
+
+/* Launch the configured programs once the screen is already managed. */
+static void launch_start_commands(void) {
+    int i;
+
+    if (!n_start)
+        return;
+    signal(SIGCHLD, SIG_IGN);   /* fire and forget; nothing here waits */
+    for (i = 0; i < n_start; i++) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            execl("/bin/sh", "sh", "-c", start_cmds[i], (char *)NULL);
+            _exit(127);
+        }
+        if (pid < 0)
+            fprintf(stderr, "frwm: cannot start '%s'\n", start_cmds[i]);
+        else
+            start_pids[i] = pid;
+    }
+}
+
+static void kill_started(void) {
+    int i;
+
+    for (i = 0; i < n_start; i++)
+        if (start_pids[i] > 0) {
+            kill(start_pids[i], SIGTERM);
+            start_pids[i] = 0;
+        }
+}
+
 /* ---- command line ---- */
 
 #define FRWM_VERSION "0.2"
@@ -950,10 +1156,25 @@ static void usage(FILE *out) {
 "options:\n"
 "  -h, --help             show this help and exit\n"
 "  -v, --version          print the version and exit\n"
-"  -n, --nested [GEOM]    run nested: start Xephyr (or Xvfb, if Xephyr is not\n"
-"                         installed) on the first free display and manage\n"
-"                         that one instead of $DISPLAY. GEOM is\n"
-"                         WIDTHxHEIGHT[xDEPTH]; default 1024x768x24.\n"
+"  -n, --nested [GEOM]    run nested in a normal window: start Xephyr (or\n"
+"                         Xnest) on the first free display and manage that\n"
+"                         one instead of $DISPLAY. GEOM is WIDTHxHEIGHT\n"
+"                         [xDEPTH]; default 1024x768x24. Fails if neither\n"
+"                         server is installed - it never silently falls back\n"
+"                         to an invisible screen.\n"
+"  -H, --headless [GEOM]  same, but on Xvfb: no window at all. For CI and\n"
+"                         screenshots; you cannot see or click it.\n"
+"  -c, --config PATH      read settings from PATH instead of the default\n"
+"                         search (./frwm.cfg, $XDG_CONFIG_HOME/frwm/frwm.cfg,\n"
+"                         ~/.config/frwm/frwm.cfg, ~/.frwm.cfg).\n"
+"\n"
+"config (frwm.cfg):\n"
+"  desktop COLOR          background            border N      frame width 0..32\n"
+"  normal_border COLOR    unfocused frame       focus_border COLOR  focused\n"
+"  key_step N             arrow key distance    edge_keep N   keep on screen\n"
+"  cursor NAME            left_ptr, xterm, hand1, fleur, watch, ...\n"
+"  menu_font FONT         core font for the menu\n"
+"  start COMMAND          run at startup, e.g. start xterm -e top (up to 8)\n"
 "\n"
 "keys:\n"
 "  Alt+LeftDrag            move window        Alt+arrow         move 16 px\n"
@@ -964,7 +1185,7 @@ static void usage(FILE *out) {
 "exit: Ctrl+C / SIGTERM, or \"Exit frwm\" in the menu.\n"
 "\n"
 "Running nested is the easy way to try it without touching your session:\n"
-"  frwm --nested 1280x800 &\n"
+"  frwm --nested 1280x800 &      # opens a window in your current session\n"
 "  DISPLAY=:1 xterm &            # whatever display frwm printed\n");
 }
 
@@ -999,10 +1220,49 @@ static int wait_for_display(const char *name, pid_t pid) {
     return 0;
 }
 
-static int start_nested(const char *geom) {
-    char g[64], name[32];
+/* Which server --nested / --headless should try. */
+#define SRV_WINDOW 0   /* must be visible in the current session: Xephyr/Xnest */
+#define SRV_HEADLESS 1 /* Xvfb: no window, only useful for tests and CI */
+
+/* Name of the server we actually exec'd, for the log line. Linux-only best
+ * effort; anything else falls back to "nested server". */
+static const char *server_name(pid_t pid, char *buf, size_t n) {
+#ifdef __linux__
+    char path[64];
+    FILE *f;
+    size_t len;
+
+    snprintf(path, sizeof(path), "/proc/%d/comm", (int)pid);
+    f = fopen(path, "r");
+    if (f) {
+        if (fgets(buf, (int)n, f)) {
+            len = strlen(buf);
+            while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
+                buf[--len] = '\0';
+            if (len)
+                return buf;
+        }
+        fclose(f);
+    }
+#else
+    (void)pid;
+    (void)buf;
+    (void)n;
+#endif
+    snprintf(buf, n, "server");
+    return buf;
+}
+
+static int start_nested(const char *geom, int kind) {
+    char g[64], name[32], srv[32];
     int n, depth = 0;
     const char *p;
+
+    if (kind == SRV_WINDOW && !XOpenDisplay(NULL)) {
+        fprintf(stderr, "frwm: --nested needs a running X session ($DISPLAY) "
+                        "to host the window\n");
+        return 0;
+    }
 
     snprintf(g, sizeof(g), "%s", geom);
     for (p = g; *p; p++)
@@ -1023,28 +1283,44 @@ static int start_nested(const char *geom) {
             return 0;
         }
         if (pid == 0) {
-            /* Displays (parent) is inherited, which is what Xephyr needs. */
-            execlp("Xephyr", "Xephyr", name, "-screen", "0", g, "-ac",
-                   (char *)NULL);
-            execlp("Xvfb", "Xvfb", name, "-screen", "0", g, "-nolisten", "tcp",
-                   (char *)NULL);
+            /* $DISPLAY (the parent) is inherited, which is what Xephyr and
+             * Xnest need: they are ordinary clients of the session that host
+             * their window. */
+            if (kind == SRV_WINDOW) {
+                execlp("Xephyr", "Xephyr", name, "-screen", g, "-ac",
+                       "-title", "frwm-nested", (char *)NULL);
+                execlp("Xnest", "Xnest", name, "-geometry", g, "-ac",
+                       (char *)NULL);
+            } else {
+                execlp("Xvfb", "Xvfb", name, "-screen", "0", g,
+                       "-nolisten", "tcp", (char *)NULL);
+            }
             _exit(127);
         }
 
         if (wait_for_display(name, pid)) {
             nested_pid = pid;
             setenv("DISPLAY", name, 1);
-            printf("frwm: nested display %s (%s)\n", name, g);
+            printf("frwm: %s display %s (%s) via %s\n",
+                   kind == SRV_WINDOW ? "nested" : "headless", name, g,
+                   server_name(pid, srv, sizeof(srv)));
             fflush(stdout);
             return 1;
         }
         if (WIFEXITED(nested_status) && WEXITSTATUS(nested_status) == 127) {
-            fprintf(stderr, "frwm: --nested needs Xephyr or Xvfb in PATH\n");
+            if (kind == SRV_WINDOW)
+                fprintf(stderr,
+                        "frwm: --nested runs in a window, so it needs Xephyr\n"
+                        "       (package xorg-server-xephyr, or xnest). Neither "
+                        "is in PATH.\n"
+                        "       Use --headless to run on Xvfb, with no window.\n");
+            else
+                fprintf(stderr, "frwm: --headless needs Xvfb in PATH\n");
             return 0;
         }
         kill(pid, SIGTERM);
     }
-    fprintf(stderr, "frwm: --nested found no free display to start a server on\n");
+    fprintf(stderr, "frwm: found no free display to start a server on\n");
     return 0;
 }
 
@@ -1053,6 +1329,8 @@ int main(int argc, char **argv) {
     XColor color, exact;
     int i;
     const char *nested_geom = NULL;
+    const char *config_arg = NULL;
+    int nested_kind = SRV_WINDOW;
 
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -1062,7 +1340,16 @@ int main(int argc, char **argv) {
         } else if (!strcmp(a, "-v") || !strcmp(a, "--version")) {
             printf("frwm " FRWM_VERSION "\n");
             return 0;
-        } else if (!strcmp(a, "-n") || !strcmp(a, "--nested")) {
+        } else if (!strcmp(a, "-c") || !strcmp(a, "--config")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "frwm: %s needs a path\n", a);
+                return 2;
+            }
+            config_arg = argv[++i];
+        } else if (!strcmp(a, "-n") || !strcmp(a, "--nested") ||
+                   !strcmp(a, "-H") || !strcmp(a, "--headless")) {
+            nested_kind = (a[1] == 'H' || a[2] == 'h') ? SRV_HEADLESS
+                                                       : SRV_WINDOW;
             nested_geom = (i + 1 < argc && argv[i + 1][0] != '-')
                               ? argv[++i] : "1024x768x24";
         } else {
@@ -1072,13 +1359,23 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (config_arg) {
+        if (!load_config(config_arg, 1))
+            return 1;
+    } else {
+        const char *found = find_config();
+        if (found)
+            load_config(found, 0);
+    }
+
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    atexit(kill_started);
     atexit(kill_nested);
     XSetErrorHandler(on_x_error);
 
     /* --nested has to come before XOpenDisplay: it rewrites $DISPLAY. */
-    if (nested_geom && !start_nested(nested_geom))
+    if (nested_geom && !start_nested(nested_geom, nested_kind))
         return 1;
 
     dpy = XOpenDisplay(NULL);
@@ -1097,12 +1394,10 @@ int main(int argc, char **argv) {
     net_client_list = XInternAtom(dpy, "_NET_CLIENT_LIST", False);
     net_active_window = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
 
-    normal_border = BlackPixel(dpy, screen);
-    focus_border = XAllocNamedColor(dpy, DefaultColormap(dpy, screen),
-                                    "red", &color, &exact)
-                       ? color.pixel : WhitePixel(dpy, screen);
+    normal_border = lookup_color(normal_border_name, BlackPixel(dpy, screen));
+    focus_border = lookup_color(focus_border_name, WhitePixel(dpy, screen));
 
-    if (XAllocNamedColor(dpy, DefaultColormap(dpy, screen), BG_COLOR,
+    if (XAllocNamedColor(dpy, DefaultColormap(dpy, screen), bg_color,
                          &color, &exact))
         XSetWindowBackground(dpy, root, color.pixel);
     else
@@ -1121,7 +1416,9 @@ int main(int argc, char **argv) {
     menu_sep = lookup_color("gray45", WhitePixel(dpy, screen));
     menu_edge = lookup_color("gray65", WhitePixel(dpy, screen));
     menu_gc = XCreateGC(dpy, root, 0, NULL);
-    menu_font = XLoadQueryFont(dpy, "fixed");
+    menu_font = XLoadQueryFont(dpy, menu_font_name);
+    if (!menu_font)
+        menu_font = XLoadQueryFont(dpy, "fixed");
     if (!menu_font)
         menu_font = XLoadQueryFont(dpy, "6x13");
     if (menu_font && menu_gc)
@@ -1142,7 +1439,13 @@ int main(int argc, char **argv) {
     net_client_list_update();
     net_active_update();
     scan_existing();
+    launch_start_commands();
 
+    if (config_path_used)
+        printf("frwm: config %s (border=%d, key_step=%d, edge_keep=%d, "
+               "desktop=%s, cursor=%s, start=%d)\n",
+               config_path_used, border_w, key_step, edge_keep, bg_color,
+               cursor_name, n_start);
     printf("frwm: altmask=0x%x lockmasks={0x%x, 0x%x, 0x%x} cursor=0x%lx\n",
            altmask, lockmasks[0], lockmasks[1], lockmasks[2],
            (unsigned long)ptr_cursor);
@@ -1200,8 +1503,8 @@ int main(int argc, char **argv) {
                 {
                     XWindowAttributes fa;
                     if (XGetWindowAttributes(dpy, c->frame, &fa)) {
-                        int nx = (r->value_mask & CWX) ? r->x - BORDER_W : fa.x;
-                        int ny = (r->value_mask & CWY) ? r->y - BORDER_W : fa.y;
+                        int nx = (r->value_mask & CWX) ? r->x - border_w : fa.x;
+                        int ny = (r->value_mask & CWY) ? r->y - border_w : fa.y;
                         move_frame(c, nx, ny);
                     }
                 }
@@ -1210,9 +1513,9 @@ int main(int argc, char **argv) {
                     if (XGetWindowAttributes(dpy, c->frame, &fa)
                         && XGetWindowAttributes(dpy, c->window, &ca))
                         resize_client(c,
-                                      (r->value_mask & CWWidth) ? r->width + 2 * BORDER_W
+                                      (r->value_mask & CWWidth) ? r->width + 2 * border_w
                                                                 : fa.width,
-                                      (r->value_mask & CWHeight) ? r->height + 2 * BORDER_W
+                                      (r->value_mask & CWHeight) ? r->height + 2 * border_w
                                                                  : fa.height);
                 }
                 break;
@@ -1359,10 +1662,10 @@ int main(int argc, char **argv) {
                 } else if (c && (sym == XK_Left || sym == XK_Right ||
                                  sym == XK_Up || sym == XK_Down)) {
                     XWindowAttributes fa;
-                    int dx = sym == XK_Left ? -KEY_STEP
-                             : sym == XK_Right ? KEY_STEP : 0;
-                    int dy = sym == XK_Up ? -KEY_STEP
-                             : sym == XK_Down ? KEY_STEP : 0;
+                    int dx = sym == XK_Left ? -key_step
+                             : sym == XK_Right ? key_step : 0;
+                    int dy = sym == XK_Up ? -key_step
+                             : sym == XK_Down ? key_step : 0;
                     if (!XGetWindowAttributes(dpy, c->frame, &fa))
                         break;
                     if (shift)

@@ -4,6 +4,12 @@ A fork of [`rwm`](https://github.com/Rainy101112/rwm) that keeps the original id
 (**one C file, Xlib only, no decorations, no taskbar, no config file**) and fixes
 what made it hostile to use and wrong on the wire.
 
+> **Naming warning.** `Rainy101112/rwm` is *this* upstream: "A simple Window
+> Manager based on X11", C, ~540 lines, BSD-3-Clause.
+> `Rainy101112/rvm` — one letter away — is a different project entirely:
+> "A simple cross-platform virtual machine", C, MIT, ~120 KB. Forking the
+> wrong one is an easy mistake; nothing here comes from the VM.
+
 Upstream `rwm` is 543 lines. It reparents windows into frames and does almost
 nothing else: three keyboard grabs (`Alt+F4`, `Alt+q`, `Alt+Tab`), no ICCCM
 `ConfigureNotify` after a WM-initiated move, no `WM_STATE`, no EWMH at all. You
@@ -29,6 +35,48 @@ make test                     # headless self-test, 31 assertions
 
 Exit with `Ctrl+C` in the terminal you started it from, or `Alt+F4` on an empty
 desktop area (there is no other way out — see *Deliberately missing*).
+
+## Configuration: `frwm.cfg` (optional)
+
+frwm runs on its defaults with no file at all. If one is present it is read
+before the display is opened:
+
+```
+./frwm.cfg
+$XDG_CONFIG_HOME/frwm/frwm.cfg
+~/.config/frwm/frwm.cfg
+~/.frwm.cfg
+```
+
+or pass `frwm --config PATH`. One `setting value` per line, `#`/`;` starts a
+comment line, unknown settings are reported on stderr and ignored — a typo
+never costs you the session. `frwm.cfg.example` is the annotated version:
+
+```
+desktop        gray30        # root background: X colour name or #rrggbb
+border         3              # frame border in pixels, 0..32
+normal_border  black          # unfocused frame colour
+focus_border   red            # focused frame colour
+key_step       16             # pixels per Alt+arrow press, 1..400
+edge_keep      40             # px of the frame that always stay on screen
+cursor         left_ptr       # left_ptr, xterm, hand1, fleur, watch, ...
+menu_font      fixed          # core font used by the root menu
+
+start xterm -e top            # run once the screen is managed (up to 8)
+start xclock -geometry 120x120+20+20
+```
+
+`start` lines go through `/bin/sh -c`, are launched only after the existing
+windows have been mapped (so they are managed like any other client), and are
+sent SIGTERM when frwm exits. The startup banner says what was read:
+
+```
+frwm: config /home/you/.config/frwm/frwm.cfg (border=3, key_step=16, edge_keep=40, desktop=gray30, cursor=left_ptr, start=2)
+```
+
+This is the one place where the fork grew beyond "no configuration": it is a
+flat key/value file with no parser, no includes, no scripting — the mismatch
+with the paragraph below is intentional and documented.
 
 ## Command line
 
@@ -143,9 +191,10 @@ combination set (CapsLock/NumLock/ScrollLock × Alt, eight grabs per key), and
 
 ## Deliberately missing (this is the point of the fork)
 
-No title bar, no window buttons, no taskbar, no workspaces, no config file, no
-`PResizeInc` (terminals resize in pixel steps, not character cells), single
-screen only (`DefaultScreen`), no `_NET_WM_STATE` / `_NET_CLIENT_LIST_STACKING`.
+No title bar, no window buttons, no taskbar, no workspaces, no config
+*language* (a flat key/value file only, see above), no `PResizeInc` (terminals
+resize in pixel steps, not character cells), single screen only
+(`DefaultScreen`), no `_NET_WM_STATE` / `_NET_CLIENT_LIST_STACKING`.
 If you want those, use a WM that has them; frwm stays a 850-line single file.
 
 ## Self-test
@@ -154,7 +203,7 @@ If you want those, use a WM that has them; frwm stays a 850-line single file.
 asserts on `xwininfo`/`xprop`/the test client's own event log. Last run:
 
 ```
-31 passed, 0 failed
+39 passed, 0 failed
 ```
 
 covering: frame geometry, drag move/resize deltas, the `ConfigureRequest`
@@ -169,6 +218,12 @@ The last five are the CLI and nesting: `--help` exits 0 with a usage line,
 `--version`, `--nested` bringing up a server and reporting its display, that
 display being managed (`_NET_SUPPORTED` present on it), and the server being
 torn down when frwm exits.
+
+The last seven cover `frwm.cfg`: `--config` being read and reported, a `start`
+program being launched and managed, `border 6` giving a frame of client+12,
+`key_step 32` moving exactly 32 px, `desktop navy` showing up as (0,0,128) in a
+real screenshot, an unknown setting warning instead of dying, and a missing
+`--config` path being fatal.
 
 One thing the headless test cannot assert: the cursor. `GetWindowAttributes` has
 no cursor field at all (the protocol reply does not carry it) and Xvfb does not
@@ -196,4 +251,6 @@ BSD-3-Clause, same as upstream. `LICENSE` keeps
 - **光标**：以前从头到尾没定义过光标。cursor 为 `None` 的窗口继承父窗口，而根窗口的 `None` 意思是"完全不画指针"——裸服务器（Xvfb、没带会话的 Xorg）正是这样。frame 创建时没给 cursor，于是整块桌面可能一根指针都看不见。现在启动时 `XC_left_ptr` 只创建一次，根窗口先定义、每个 frame 再定义，并把它传给按钮 grab，拖动时也不会被客户端的空白 cursor 顶掉。
 - **右键菜单**：桌面空白处右键弹出菜单，列出当前窗口（`*` 为焦点窗口）、`Close window`、`Exit frwm`；纯 Xlib 图元 + 核心 `fixed` 字体绘制，打开时抓指针和键盘，`↑/↓` 选择、`Return` 执行、`Esc` 取消。客户端窗口内的右键仍然交给客户端，只有桌面空白处才弹菜单。
 - **命令行**：`--help` / `--version` / `--nested [WxH[xD]]`。`--nested` 自己挑一个空闲 display 号起 Xephyr（没装就退到 Xvfb），等到能连上再改写 `$DISPLAY` 并接管它，退出时把那个服务器一起带走——想试又不想动自己的 startx 会话就用这个。启动行会打印 `cursor=0x...`，非零就说明光标真的装上去了；`XCreateFontCursor` 在完全没有字体路径的服务器上会失败，此时退回到手画的 8×12 位图箭头，连字体都不依赖。
-- **不做**：标题栏、任务栏、工作区、配置文件、`PResizeInc`、多屏——保持原来的极简定位。
+- **配置文件 `frwm.cfg`**（可选，没有就用默认值）：`desktop` / `border` / `normal_border` / `focus_border` / `key_step` / `edge_keep` / `cursor` / `menu_font`，以及可重复的 `start <命令>`——一行一条、`#` 注释、未知键只警告不致命，`start` 走 `/bin/sh -c`，在已有窗口都接管完之后才启动，退出时一起 SIGTERM。查找顺序 `./frwm.cfg` → `$XDG_CONFIG_HOME/frwm/frwm.cfg` → `~/.config/frwm/frwm.cfg` → `~/.frwm.cfg`，也可 `--config PATH`。这是唯一超出"无配置"定位的地方，故意做成扁平 key/value，没有解析器、没有 include、没有脚本。
+- **一个容易踩的坑**：上游是 `Rainy101112/rwm`（X11 窗口管理器，BSD-3-Clause，~540 行）；`Rainy101112/rvm` 只差一个字母，是"跨平台虚拟机"（MIT，~120 KB），两者毫无关系。
+- **不做**：标题栏、任务栏、工作区、`PResizeInc`、多屏——保持原来的极简定位。
