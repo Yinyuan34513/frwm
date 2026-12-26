@@ -73,8 +73,7 @@ fi
 DISPLAY=$D xdotool windowmove "$B" 460 60
 sleep 0.5
 
-# ---- 1. reparenting -------------------------------------------------------
-eq "reparent: frame width = client + 6" "$(geo_w "$FRAME")" "$(( $(geo_w "$A") + 6 ))"
+# ---- 1. reparenting -------------------------------------------------------eq "reparent: frame width = client + 6" "$(geo_w "$FRAME")" "$(( $(geo_w "$A") + 6 ))"
 eq "reparent: frame x = client abs x - 3" "$(abs_x "$FRAME")" "$(( $(abs_x "$A") - 3 ))"
 
 # ---- 2. Alt+LeftDrag moves by exactly the pointer delta -------------------
@@ -190,6 +189,30 @@ if [ "$rx" -le 760 ] && [ "$rx" -ge -200 ]; then
     pass "off-screen clamp: x=$rx stays reachable"
 else
     fail "off-screen clamp: x stays reachable" "$rx" "<=760"
+fi
+
+# ---- 12. right click on the desktop opens the menu -----------------------
+DISPLAY=$D xdotool mousemove 700 520 click 3; sleep 0.6
+M=$(DISPLAY=$D xdotool search --name '^frwm-menu$' | head -1)
+if [ -n "$M" ]; then
+    pass "menu: right click on bare desktop opens it"
+else
+    fail "menu: right click on bare desktop opens it" "no frwm-menu window" "a menu"
+fi
+
+if [ -n "$M" ]; then
+    mx=$(abs_x "$M"); my=$(abs_y "$M")
+    # the list is newest-first, so entry 0 is the most recently mapped client
+    DISPLAY=$D xdotool mousemove $((mx + 20)) $((my + 16)) click 1; sleep 0.7
+    eq "menu: first entry focuses that window" "$(focus)" "$H"
+fi
+
+DISPLAY=$D xdotool mousemove 700 520 click 3; sleep 0.6
+DISPLAY=$D xdotool key Escape; sleep 0.6
+if [ -z "$(DISPLAY=$D xdotool search --name '^frwm-menu$' | head -1)" ]; then
+    pass "menu: Esc dismisses it"
+else
+    fail "menu: Esc dismisses it" "menu still mapped" "gone"
 fi
 
 echo

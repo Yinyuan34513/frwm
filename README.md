@@ -38,7 +38,16 @@ desktop area (there is no other way out — see *Deliberately missing*).
 | `Alt+Shift+←/→/↑/↓` | resize window by 16 px |
 | `Alt+Tab` / `Alt+Shift+Tab` | cycle focus forward / backward |
 | `Alt+F4`, `Alt+Q` | close focused window (falls back to the window under the pointer) |
+| right click on the desktop | menu: managed windows, `Close window`, `Exit frwm` |
 | click | focus |
+
+The menu is drawn with Xlib primitives and the core `fixed` font, grabs the
+pointer and keyboard while it is open, and works without a mouse: `↑`/`↓` move,
+`Return` activates, `Esc` cancels. Right clicks inside a client window are left
+to the client — only bare desktop right clicks open it (that is why the frame
+border, all 3 px of it, still belongs to the WM).
+
+![the root menu](docs/menu.png)
 
 Focus follows the pointer, with one deliberate exception: after a keyboard focus
 change (`Alt+Tab`) the new focus is kept **until the pointer actually moves**, so
@@ -82,6 +91,16 @@ resizing, and the EWMH minimum `_NET_SUPPORTED`, `_NET_CLIENT_LIST`,
 `_NET_ACTIVE_WINDOW` (including honouring `_NET_ACTIVE_WINDOW` client messages),
 so panel/taskbar/switcher/screen-recorder code can see what is going on.
 
+**6. The pointer could disappear.** Neither upstream nor the first cut of this
+fork ever defined a cursor. A window with a `None` cursor inherits its parent's,
+and a root window with a `None` cursor means *draw no pointer at all* — which is
+exactly what a bare server (Xvfb, or Xorg started without a session) reports.
+Frames were created without an explicit cursor and inherited that, so the whole
+desktop could come up with an invisible pointer. `frwm` now creates
+`XC_left_ptr` once, defines it on the root *before* any frame exists, defines it
+on every frame, and passes it to the button grabs so a drag never swaps in a
+blank cursor over a client that sets one.
+
 Everything upstream got right is kept: reparenting into frames,
 `XAddToSaveSet`, the `BadAccess` probe for an existing WM, the Alt/Lock modifier
 combination set (CapsLock/NumLock/ScrollLock × Alt, eight grabs per key), and
@@ -100,14 +119,21 @@ If you want those, use a WM that has them; frwm stays a 850-line single file.
 asserts on `xwininfo`/`xprop`/the test client's own event log. Last run:
 
 ```
-24 passed, 0 failed
+26 passed, 0 failed
 ```
 
 covering: frame geometry, drag move/resize deltas, the `ConfigureRequest`
 regression, synthetic `ConfigureNotify`, `Alt+Tab` focus and its
 pointer-at-rest behaviour, focus returning on pointer motion, every arrow
 binding, `WM_DELETE_WINDOW` delivery, `_NET_CLIENT_LIST`,
-`_NET_ACTIVE_WINDOW`, `WM_STATE`, `PMinSize` clamping, and the off-screen clamp.
+`_NET_ACTIVE_WINDOW`, `WM_STATE`, `PMinSize` clamping, the off-screen clamp,
+the root menu opening on a bare-desktop right click, its first entry focusing
+the newest window, and `Esc` dismissing it.
+
+One thing the headless test cannot assert: the cursor. `GetWindowAttributes` has
+no cursor field at all (the protocol reply does not carry it) and Xvfb does not
+composite the pointer into its framebuffer, so there is nothing to read back.
+That fix is verified by inspection plus a real server.
 
 `tests/fclient.c` is the test client (`plain` / `nocm` / `keys` / `hints`) — it
 prints every event it receives, so the tests assert on what the WM actually did
@@ -127,4 +153,6 @@ BSD-3-Clause, same as upstream. `LICENSE` keeps
 - **真 bug**：上游 `ConfigureRequest` 把 frame 偏移算了两遍（客户端在 frame 里坐标本就是相对的），`windowmove 300 200` 实际落在 **600,400**；根因是漏了 ICCCM 4.1.5 要求的 synthetic `ConfigureNotify`。现已改为客户端钉在 frame 的 (0,0)、只移动 frame、补发根坐标通知，实测落在 **300,200**。
 - **人机工程**：新增 `Alt+方向键` 移动、`Alt+Shift+方向键` 缩放、`Alt+Shift+Tab` 反向切换、焦点为空时 `Alt+F4` 关指针下的窗口，以及"键盘换焦后指针不动就不抢回焦点"（否则 `Alt+Tab` 立刻被 EnterNotify 撤销）。
 - **协议**：补 `WM_STATE`、`WM_TAKE_FOCUS`、`PMinSize/PMaxSize` 钳制、离屏钳制，以及 EWMH 三件套 `_NET_SUPPORTED/_NET_CLIENT_LIST/_NET_ACTIVE_WINDOW`。
+- **光标**：以前从头到尾没定义过光标。cursor 为 `None` 的窗口继承父窗口，而根窗口的 `None` 意思是"完全不画指针"——裸服务器（Xvfb、没带会话的 Xorg）正是这样。frame 创建时没给 cursor，于是整块桌面可能一根指针都看不见。现在启动时 `XC_left_ptr` 只创建一次，根窗口先定义、每个 frame 再定义，并把它传给按钮 grab，拖动时也不会被客户端的空白 cursor 顶掉。
+- **右键菜单**：桌面空白处右键弹出菜单，列出当前窗口（`*` 为焦点窗口）、`Close window`、`Exit frwm`；纯 Xlib 图元 + 核心 `fixed` 字体绘制，打开时抓指针和键盘，`↑/↓` 选择、`Return` 执行、`Esc` 取消。客户端窗口内的右键仍然交给客户端，只有桌面空白处才弹菜单。
 - **不做**：标题栏、任务栏、工作区、配置文件、`PResizeInc`、多屏——保持原来的极简定位。

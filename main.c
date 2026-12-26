@@ -24,6 +24,7 @@
 #include <X11/Xatom.h>
 #include <X11/Xproto.h>
 #include <X11/keysym.h>
+#include <X11/cursorfont.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,6 +77,37 @@ static Atom net_supported, net_client_list, net_active_window;
 static unsigned long normal_border;
 static unsigned long focus_border;
 
+/* The pointer must be visible everywhere, including over the desktop. A bare X
+ * server (Xvfb, or Xorg with no root cursor set) reports a None cursor on the
+ * root window, which means "draw nothing" - the pointer disappears. Frames
+ * created without an explicit cursor inherit that, so it has to be defined on
+ * the root before any frame exists, and on every frame as well. */
+static Cursor ptr_cursor;
+
+/* root menu */
+#define MENU_MAX         12
+#define MENU_MAX_WINDOWS 8
+#define MENU_PAD_X       10
+#define MENU_PAD_Y       6
+#define MENU_MIN_W       150
+#define MENU_MAX_W       320
+#define MENU_SEP_H       8
+
+#define MI_WINDOW    0
+#define MI_SEPARATOR 1
+#define MI_CLOSE     2
+#define MI_EXIT      3
+
+typedef struct {
+    char label[72];
+    int kind;               /* MI_* */
+    Window win;             /* client window, for MI_WINDOW */
+} MenuItem;
+
+static XFontStruct *menu_font;
+static GC menu_gc;
+static unsigned long menu_bg, menu_fg, menu_hl, menu_sep, menu_edge;
+
 static unsigned int altmask;
 static unsigned int lockmasks[3];
 
@@ -112,6 +144,15 @@ static int on_x_error(Display *d, XErrorEvent *e) {
 static void on_signal(int sig) {
     (void)sig;
     _exit(0);           /* the server reparents saved-set clients back to root */
+}
+
+static unsigned long lookup_color(const char *name, unsigned long fallback) {
+    XColor color, exact;
+
+    if (XAllocNamedColor(dpy, DefaultColormap(dpy, screen), name, &color,
+                         &exact))
+        return color.pixel;
+    return fallback;
 }
 
 static Client *find_client(Window w) {
@@ -508,7 +549,7 @@ static void grab_button(unsigned int button, unsigned int base) {
     for (i = 0; i < n; i++)
         XGrabButton(dpy, button, combos[i], root, False,
                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
-                    GrabModeAsync, GrabModeAsync, None, None);
+                    GrabModeAsync, GrabModeAsync, None, ptr_cursor);
 }
 
 static void grab_bindings(void) {
@@ -545,6 +586,8 @@ static void manage(Window w) {
     XSelectInput(dpy, frame, SubstructureRedirectMask | SubstructureNotifyMask
                             | EnterWindowMask);
     XSelectInput(dpy, w, EnterWindowMask);
+    if (ptr_cursor)
+        XDefineCursor(dpy, frame, ptr_cursor);
 
     XAddToSaveSet(dpy, w);
     XReparentWindow(dpy, w, frame, 0, 0);
@@ -572,6 +615,259 @@ static void scan_existing(void) {
     }
     if (children)
         XFree(children);
+}
+
+/* ---- root menu ---- */
+
+/* A right click on bare desktop opens a small menu: the managed windows, then
+ * "close" and "exit". It is drawn with Xlib primitives and the core "fixed"
+ * font so the fork keeps its single dependency; if the font is missing the
+ * items still work, they just have no text. Keyboard works too: arrows move,
+ * Return activates, Esc cancels. */
+
+static int menu_text_w(const char *s) {
+    if (menu_font)
+        return XTextWidth(menu_font, s, (int)strlen(s));
+    return (int)strlen(s) * 6;
+}
+
+static int menu_item_h(void) {
+    if (menu_font)
+        return menu_font->ascent + menu_font->descent + 2 * MENU_PAD_Y;
+    return 20;
+}
+
+static int menu_height_at(MenuItem *items, int i) {
+    return items[i].kind == MI_SEPARATOR ? MENU_SEP_H : menu_item_h();
+}
+
+static int menu_build(MenuItem *items) {
+    Client *c;
+    int n = 0;
+    char title[64];
+
+    for (c = clients; c && n < MENU_MAX_WINDOWS; c = c->next) {
+        char *name = NULL;
+        if (XFetchName(dpy, c->window, &name) && name) {
+            snprintf(title, sizeof(title), "%s", name);
+            XFree(name);
+        } else {
+            snprintf(title, sizeof(title), "0x%lx", (unsigned long)c->window);
+        }
+        snprintf(items[n].label, sizeof(items[n].label), "%s%s",
+                 c->window == focused ? "* " : "  ", title);
+        items[n].kind = MI_WINDOW;
+        items[n].win = c->window;
+        n++;
+    }
+    items[n].kind = MI_SEPARATOR;
+    items[n].label[0] = '\0';
+    items[n].win = None;
+    n++;
+    strcpy(items[n].label, "Close window");
+    items[n].kind = MI_CLOSE;
+    items[n].win = None;
+    n++;
+    strcpy(items[n].label, "Exit frwm");
+    items[n].kind = MI_EXIT;
+    items[n].win = None;
+    n++;
+    return n;
+}
+
+static void menu_layout(MenuItem *items, int n, int *tops, int *mw, int *mh) {
+    int i, y = 1, w = MENU_MIN_W;
+
+    for (i = 0; i < n; i++) {
+        tops[i] = y;
+        y += menu_height_at(items, i);
+        if (items[i].kind != MI_SEPARATOR) {
+            int tw = menu_text_w(items[i].label) + 2 * MENU_PAD_X + 8;
+            if (tw > w)
+                w = tw;
+        }
+    }
+    *mw = w > MENU_MAX_W ? MENU_MAX_W : w;
+    *mh = y + 1;
+}
+
+static void menu_paint(Window w, MenuItem *items, int n, int mw, int mh,
+                       int *tops, int sel) {
+    int i;
+
+    XSetForeground(dpy, menu_gc, menu_bg);
+    XFillRectangle(dpy, w, menu_gc, 0, 0, (unsigned int)mw, (unsigned int)mh);
+
+    for (i = 0; i < n; i++) {
+        if (items[i].kind == MI_SEPARATOR) {
+            int y = tops[i] + MENU_SEP_H / 2;
+            XSetForeground(dpy, menu_gc, menu_sep);
+            XDrawLine(dpy, w, menu_gc, 4, y, mw - 5, y);
+            continue;
+        }
+        if (i == sel) {
+            XSetForeground(dpy, menu_gc, menu_hl);
+            XFillRectangle(dpy, w, menu_gc, 1, (unsigned int)tops[i],
+                           (unsigned int)(mw - 2), (unsigned int)menu_item_h());
+        }
+        if (menu_font) {
+            int baseline = tops[i] + MENU_PAD_Y + menu_font->ascent;
+            XSetForeground(dpy, menu_gc, menu_fg);
+            XDrawString(dpy, w, menu_gc, MENU_PAD_X, baseline, items[i].label,
+                        (int)strlen(items[i].label));
+        }
+    }
+
+    XSetForeground(dpy, menu_gc, menu_edge);
+    XDrawRectangle(dpy, w, menu_gc, 0, 0, (unsigned int)(mw - 1),
+                   (unsigned int)(mh - 1));
+    XFlush(dpy);
+}
+
+static int menu_hit(MenuItem *items, int n, int *tops, int y, int mh) {
+    int i;
+
+    if (y < 0 || y >= mh)
+        return -1;
+    for (i = 0; i < n; i++) {
+        int top = tops[i];
+        int h = menu_height_at(items, i);
+        if (y >= top && y < top + h)
+            return items[i].kind == MI_SEPARATOR ? -1 : i;
+    }
+    return -1;
+}
+
+/* Next selectable entry in direction dir (+1/-1), wrapping around. */
+static int menu_step(MenuItem *items, int n, int from, int dir) {
+    int i = from;
+
+    for (;;) {
+        if (i < 0)
+            i = dir > 0 ? 0 : n - 1;
+        else
+            i = (i + dir + n) % n;
+        if (i == from && from >= 0)
+            return from;
+        if (items[i].kind != MI_SEPARATOR)
+            return i;
+    }
+}
+
+static void menu_open(int mx, int my) {
+    MenuItem items[MENU_MAX];
+    int tops[MENU_MAX];
+    int n = menu_build(items);
+    int mw, mh, sel = -1, done = 0, result = -1;
+    XSetWindowAttributes sa;
+    Window w;
+    XEvent e;
+
+    menu_layout(items, n, tops, &mw, &mh);
+    if (mx + mw > screen_w())
+        mx = screen_w() - mw;
+    if (my + mh > screen_h())
+        my = screen_h() - mh;
+    if (mx < 0)
+        mx = 0;
+    if (my < 0)
+        my = 0;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.override_redirect = True;
+    sa.background_pixel = menu_bg;
+    sa.border_pixel = menu_edge;
+    sa.save_under = True;
+    sa.cursor = ptr_cursor;
+    sa.event_mask = ExposureMask | ButtonPressMask | ButtonReleaseMask |
+                    PointerMotionMask | KeyPressMask;
+    w = XCreateWindow(dpy, root, mx, my, (unsigned int)mw, (unsigned int)mh, 1,
+                      CopyFromParent, InputOutput, CopyFromParent,
+                      CWOverrideRedirect | CWBackPixel | CWBorderPixel |
+                          CWSaveUnder | CWCursor | CWEventMask,
+                      &sa);
+    XStoreName(dpy, w, "frwm-menu");
+    XMapRaised(dpy, w);
+    menu_paint(w, items, n, mw, mh, tops, sel);
+
+    if (XGrabPointer(dpy, w, False,
+                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+                     GrabModeAsync, GrabModeAsync, None, ptr_cursor,
+                     CurrentTime) != GrabSuccess) {
+        XDestroyWindow(dpy, w);
+        XFlush(dpy);
+        return;
+    }
+    XGrabKeyboard(dpy, w, False, GrabModeAsync, GrabModeAsync, CurrentTime);
+
+    while (!done) {
+        XNextEvent(dpy, &e);
+        switch (e.type) {
+            case Expose:
+                if (e.xexpose.count == 0)
+                    menu_paint(w, items, n, mw, mh, tops, sel);
+                break;
+            case MotionNotify: {
+                int hit = menu_hit(items, n, tops, e.xmotion.y, mh);
+                if (hit != sel) {
+                    sel = hit;
+                    menu_paint(w, items, n, mw, mh, tops, sel);
+                }
+                break;
+            }
+            case ButtonPress: {
+                /* Activate on press: the release belongs to the click that
+                 * opened the menu and must not re-trigger anything. */
+                result = menu_hit(items, n, tops, e.xbutton.y, mh);
+                done = 1;
+                break;
+            }
+            case ButtonRelease:
+                break;
+            case KeyPress: {
+                KeySym k = XLookupKeysym(&e.xkey, 0);
+                if (k == XK_Escape) {
+                    done = 1;
+                } else if (k == XK_Up || k == XK_Down) {
+                    sel = menu_step(items, n, sel, k == XK_Up ? -1 : 1);
+                    menu_paint(w, items, n, mw, mh, tops, sel);
+                } else if (k == XK_Return || k == XK_KP_Enter ||
+                           k == XK_space) {
+                    if (sel >= 0)
+                        result = sel;
+                    done = 1;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    XUngrabKeyboard(dpy, CurrentTime);
+    XUngrabPointer(dpy, CurrentTime);
+    XDestroyWindow(dpy, w);
+    XFlush(dpy);
+
+    if (result < 0)
+        return;
+    switch (items[result].kind) {
+        case MI_WINDOW: {
+            Client *c = find_client(items[result].win);
+            if (c) {
+                XRaiseWindow(dpy, c->frame);
+                set_focus(c);
+                hold_focus_until_motion = 1;
+            }
+            break;
+        }
+        case MI_CLOSE:
+            close_focused();
+            break;
+        case MI_EXIT:
+            XCloseDisplay(dpy);
+            exit(0);
+    }
 }
 
 /* ---- main ---- */
@@ -612,6 +908,24 @@ int main(void) {
         XSetWindowBackground(dpy, root, BlackPixel(dpy, screen));
     XClearWindow(dpy, root);
 
+    /* Always hand the server a real cursor: a None cursor on the root window
+     * means the pointer is not drawn at all (visible on Xvfb / bare X). */
+    ptr_cursor = XCreateFontCursor(dpy, XC_left_ptr);
+    if (ptr_cursor)
+        XDefineCursor(dpy, root, ptr_cursor);
+
+    menu_bg = lookup_color("#101014", BlackPixel(dpy, screen));
+    menu_fg = lookup_color("gray90", WhitePixel(dpy, screen));
+    menu_hl = lookup_color("#2d5b8e", WhitePixel(dpy, screen));
+    menu_sep = lookup_color("gray45", WhitePixel(dpy, screen));
+    menu_edge = lookup_color("gray65", WhitePixel(dpy, screen));
+    menu_gc = XCreateGC(dpy, root, 0, NULL);
+    menu_font = XLoadQueryFont(dpy, "fixed");
+    if (!menu_font)
+        menu_font = XLoadQueryFont(dpy, "6x13");
+    if (menu_font && menu_gc)
+        XSetFont(dpy, menu_gc, menu_font->fid);
+
     altmask = mask_of_keysym(XK_Alt_L) | mask_of_keysym(XK_Alt_R);
     if (!altmask)
         altmask = Mod1Mask;
@@ -620,7 +934,7 @@ int main(void) {
     lockmasks[2] = mask_of_keysym(XK_Scroll_Lock);
 
     XSelectInput(dpy, root, SubstructureRedirectMask | SubstructureNotifyMask
-                            | PointerMotionMask);
+                            | PointerMotionMask | ButtonPressMask);
 
     grab_bindings();
     net_supported_publish();
@@ -632,7 +946,8 @@ int main(void) {
            altmask, lockmasks[0], lockmasks[1], lockmasks[2]);
     printf("frwm started. Alt+LeftDrag/arrows: move, Alt+RightDrag/"
            "Alt+Shift+arrows: resize,\n"
-           "              Alt+Tab / Alt+Shift+Tab: focus, Alt+F4/Q: close\n");
+           "              Alt+Tab / Alt+Shift+Tab: focus, Alt+F4/Q: close,\n"
+           "              right click on the desktop: menu\n");
     fflush(stdout);
 
     for (;;) {
@@ -699,25 +1014,39 @@ int main(void) {
             }
 
             case ButtonPress: {
-                Client *c = client_from_window(ev.xbutton.subwindow);
-                XWindowAttributes wa;
+                Client *c;
 
+                /* Right click on bare desktop, with no modifier: menu. Plain
+                 * clicks inside a client still belong to the client. */
+                if (ev.xbutton.window == root && ev.xbutton.subwindow == None &&
+                    ev.xbutton.button == Button3 &&
+                    (ev.xbutton.state & altmask) == 0) {
+                    menu_open(ev.xbutton.x_root, ev.xbutton.y_root);
+                    break;
+                }
+                if (ev.xbutton.window == root && ev.xbutton.subwindow == None)
+                    break;
+
+                c = client_from_window(ev.xbutton.subwindow);
                 if (!c)
                     break;
-                XRaiseWindow(dpy, c->frame);
-                set_focus(c);
-                drag.c = c;
-                drag.mode = (ev.xbutton.button == Button1) ? DRAG_MOVE
-                                                           : DRAG_RESIZE;
-                drag.start_x = ev.xbutton.x_root;
-                drag.start_y = ev.xbutton.y_root;
-                if (XGetWindowAttributes(dpy, c->frame, &wa)) {
-                    drag.orig_x = wa.x;
-                    drag.orig_y = wa.y;
-                    drag.orig_w = wa.width;
-                    drag.orig_h = wa.height;
-                } else {
-                    drag.c = NULL;
+                {
+                    XWindowAttributes wa;
+                    XRaiseWindow(dpy, c->frame);
+                    set_focus(c);
+                    drag.c = c;
+                    drag.mode = (ev.xbutton.button == Button1) ? DRAG_MOVE
+                                                               : DRAG_RESIZE;
+                    drag.start_x = ev.xbutton.x_root;
+                    drag.start_y = ev.xbutton.y_root;
+                    if (XGetWindowAttributes(dpy, c->frame, &wa)) {
+                        drag.orig_x = wa.x;
+                        drag.orig_y = wa.y;
+                        drag.orig_w = wa.width;
+                        drag.orig_h = wa.height;
+                    } else {
+                        drag.c = NULL;
+                    }
                 }
                 break;
             }
